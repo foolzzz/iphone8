@@ -4,6 +4,7 @@ use crate::mach::{
 use crate::macho::{map_shared_cache, MachO64, SharedCacheInfo};
 use crate::persona::{build_commpage, Iphone8Persona, COMM_PAGE64_BASE};
 use crate::threads::{KeventEntry, KeventMode, KqueueState, Scheduler64, ThreadWait, THREAD_QUANTUM};
+use crate::uikit64::{self, UiKitHookState};
 use a64cpu::cpu::{Cpu, State, Stop};
 use a64cpu::mem::{Memory, PAGE_SIZE, PROT_R, PROT_W, PROT_X};
 use std::collections::{HashMap, VecDeque};
@@ -72,6 +73,7 @@ pub struct Process64 {
     pub battery_percent: i32,
     pub scheduler: Scheduler64,
     pub mach: MachState64,
+    pub uikit_hook: Option<UiKitHookState>,
     fds: HashMap<i32, OpenFd>,
     next_fd: i32,
     mmap_cursor: u64,
@@ -141,12 +143,16 @@ impl Process64 {
 
         // Optionally map dyld_shared_cache_arm64 and stock /usr/lib/dyld when requested
         let mut shared_cache = None;
+        let mut uikit_hook = None;
         let mut entry_pc = main_entry;
         if let Some(dylinker_path) = &main_img.dylinker {
             if let Some(fw) = firmware_root {
                 let cache_path = fw.join("System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64");
                 if cache_path.is_file() {
                     if let Ok(info) = map_shared_cache(&cache_path, &mut cpu.mem) {
+                        if let Ok(hook) = uikit64::install_uikit_bridge(&mut cpu.mem, &info) {
+                            uikit_hook = hook;
+                        }
                         shared_cache = Some(info);
                     }
                 }
@@ -188,6 +194,7 @@ impl Process64 {
             "PATH=/usr/bin:/bin:/usr/sbin:/sbin",
             "DYLD_SHARED_REGION=use",
             "MallocNanoZone=0",
+            "OS_ACTIVITY_MODE=disable",
         ];
         let mut env_ptrs = Vec::with_capacity(env_strs.len());
         for s in env_strs {
@@ -256,6 +263,7 @@ impl Process64 {
             battery_percent: 100,
             scheduler,
             mach,
+            uikit_hook,
             fds: HashMap::new(),
             next_fd: 3,
             mmap_cursor: MMAP_START,
@@ -268,6 +276,7 @@ impl Process64 {
             self.inputs.pop_front();
         }
         self.inputs.push_back(event);
+        self.mach.expedite_timers();
     }
 
     /// Runs the guest cooperatively across threads until `budget` instructions elapse, a frame yield occurs,
@@ -485,9 +494,25 @@ impl Process64 {
                 .filter(|&id| id > 0xffff)
                 .collect();
             for kq_id in kq_ids {
+                let kq_busy = kq_id != u64::MAX
+                    && self
+                        .scheduler
+                        .threads
+                        .iter()
+                        .any(|t| t.workloop_kq == Some(kq_id) && !matches!(t.wait, ThreadWait::Terminated));
+                if kq_busy {
+                    continue;
+                }
                 if let Some(kq) = self.scheduler.kqueues.get_mut(&kq_id) {
+                    let mut picked_one = false;
                     for ev in &mut kq.events {
-                        if ev.filter == -8 && (ev.flags & 0x0008) == 0 && self.mach.has_message_for(ev.ident as u32) {
+                        if picked_one {
+                            break;
+                        }
+                        if (ev.flags & 0x0008) != 0 {
+                            continue;
+                        }
+                        if ev.filter == -8 && self.mach.has_message_for(ev.ident as u32) {
                             let mut raw = [0u8; 72];
                             raw[0..8].copy_from_slice(&ev.ident.to_le_bytes());
                             raw[8..10].copy_from_slice(&ev.filter.to_le_bytes());
@@ -512,6 +537,44 @@ impl Process64 {
                                 ev.flags |= 0x0008;
                             }
                             pending_wl.push((kq_id, raw, popped));
+                            picked_one = true;
+                        } else if ev.filter == -10 && ev.triggered {
+                            ev.triggered = false;
+                            let mut raw = [0u8; 72];
+                            raw[0..8].copy_from_slice(&ev.ident.to_le_bytes());
+                            raw[8..10].copy_from_slice(&ev.filter.to_le_bytes());
+                            let out_flags = ev.flags & !(0x0001 | 0x0008 | 0x0200);
+                            raw[10..12].copy_from_slice(&out_flags.to_le_bytes());
+                            raw[12..16].copy_from_slice(&ev.qos.to_le_bytes());
+                            raw[16..24].copy_from_slice(&ev.udata.to_le_bytes());
+                            raw[24..28].copy_from_slice(&(ev.fflags & 0x00ff_ffff).to_le_bytes());
+                            raw[28..32].copy_from_slice(&ev.xflags.to_le_bytes());
+                            raw[32..40].copy_from_slice(&1i64.to_le_bytes());
+                            if (ev.flags & 0x0090) != 0 {
+                                ev.flags |= 0x0008;
+                            }
+                            pending_wl.push((kq_id, raw, None));
+                            picked_one = true;
+                        } else if ev.filter == -7 && ev.timer_deadline.is_some_and(|dl| now >= dl) {
+                            let period_ms = (ev.data.max(1) as u64).min(10_000);
+                            if (ev.flags & 0x0090) != 0 {
+                                ev.timer_deadline = None;
+                                ev.flags |= 0x0008;
+                            } else {
+                                ev.timer_deadline = Some(now + Duration::from_millis(period_ms));
+                            }
+                            let mut raw = [0u8; 72];
+                            raw[0..8].copy_from_slice(&ev.ident.to_le_bytes());
+                            raw[8..10].copy_from_slice(&ev.filter.to_le_bytes());
+                            let out_flags = ev.flags & !(0x0001 | 0x0008 | 0x0200);
+                            raw[10..12].copy_from_slice(&out_flags.to_le_bytes());
+                            raw[12..16].copy_from_slice(&ev.qos.to_le_bytes());
+                            raw[16..24].copy_from_slice(&ev.udata.to_le_bytes());
+                            raw[24..28].copy_from_slice(&ev.fflags.to_le_bytes());
+                            raw[28..32].copy_from_slice(&ev.xflags.to_le_bytes());
+                            raw[32..40].copy_from_slice(&1i64.to_le_bytes());
+                            pending_wl.push((kq_id, raw, None));
+                            picked_one = true;
                         }
                     }
                 }
@@ -535,13 +598,22 @@ impl Process64 {
         if self.scheduler.bsdthread.wqthread == 0 {
             return;
         }
+        if kq_id != u64::MAX
+            && self
+                .scheduler
+                .threads
+                .iter()
+                .any(|t| t.workloop_kq == Some(kq_id) && !matches!(t.wait, ThreadWait::Terminated))
+        {
+            return;
+        }
         let active_wq = self
             .scheduler
             .threads
             .iter()
             .filter(|t| t.is_workq && !matches!(t.wait, ThreadWait::Terminated))
             .count();
-        if active_wq >= 8 {
+        if active_wq >= 32 {
             return;
         }
         let stack_size: u64 = 512 * 1024;
@@ -555,11 +627,8 @@ impl Process64 {
             let _ = self.cpu.mem.write64(st_top + 0xf0, st_top);
             let _ = self.cpu.mem.write64(st_top + 0xf8, tport as u64);
             let _ = self.cpu.mem.write64(kev_addr - 8, kq_id);
-            let mut sp = (kev_addr - 64) & !15;
+            let sp = (kev_addr - 64) & !15;
             if let Some((msg, rcv_opt)) = popped_msg {
-                let msg_buf_size = (msg.bytes.len() + 128).max(4096).min(65536);
-                let msg_buf = (kev_addr - 16 - (msg_buf_size as u64)) & !15;
-                let msg_len = msg.bytes.len() as u64;
                 let mut cursor = self.mmap_cursor;
                 let mut alloc_fn = |mem: &mut Memory, size: u64| -> Option<u64> {
                     let aligned = ((size.max(1) as usize) + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
@@ -574,6 +643,17 @@ impl Process64 {
                     mem.map_anon(va, aligned as u64, PROT_R | PROT_W).ok()?;
                     Some(va)
                 };
+                let user_buf = u64::from_le_bytes(raw_ev[40..48].try_into().unwrap());
+                let user_sz = u64::from_le_bytes(raw_ev[48..56].try_into().unwrap()) as usize;
+                let msg_len = msg.bytes.len() as u64;
+                let (msg_buf, msg_buf_size) = if user_buf != 0 && user_sz >= msg.bytes.len() + 64 {
+                    (user_buf, user_sz)
+                } else {
+                    let sz = (msg.bytes.len() + 128).max(4096).min(65536);
+                    let va = alloc_fn(&mut self.cpu.mem, sz as u64)
+                        .unwrap_or((kev_addr - 16 - (sz as u64)) & !15);
+                    (va, sz)
+                };
                 let dest_port = msg.dest_port;
                 let kr = self.mach.deliver_to_guest(
                     msg,
@@ -584,11 +664,15 @@ impl Process64 {
                     &mut alloc_fn,
                 );
                 self.mmap_cursor = cursor;
+                if std::env::var_os("IP8_TRACE_XPC").is_some() {
+                    eprintln!(
+                        "[kevent] deliver EVFILT_MACHPORT kq=0x{kq_id:x} port={dest_port} kr={kr} buf=0x{msg_buf:x} len={msg_len}"
+                    );
+                }
                 raw_ev[24..28].copy_from_slice(&kr.to_le_bytes());              // fflags = mach_msg_return_t (0 = MACH_MSG_SUCCESS)
                 raw_ev[32..40].copy_from_slice(&(dest_port as i64).to_le_bytes()); // data = port name
                 raw_ev[40..48].copy_from_slice(&msg_buf.to_le_bytes());         // ext[0] = msg_addr
                 raw_ev[48..56].copy_from_slice(&msg_len.to_le_bytes());         // ext[1] = msgh_size
-                sp = (msg_buf - 64) & !15;
             }
             let _ = self.cpu.mem.write_bytes(kev_addr, &raw_ev);
             let mut st = State::new();
@@ -604,6 +688,9 @@ impl Process64 {
             st.tpidrro_el0 = st_top + 0xf0;
             st.tpidr_el0 = st_top + 0xf0;
             self.scheduler.spawn_thread(st, tport, base, stack_size, true);
+            if let Some(last) = self.scheduler.threads.last_mut() {
+                last.workloop_kq = Some(kq_id);
+            }
         }
     }
 
@@ -680,6 +767,9 @@ impl Process64 {
 
     fn resolve_guest_path(&self, guest_path: &str) -> PathBuf {
         let trimmed = guest_path.trim_start_matches('/');
+        if matches!(trimmed, "dev/urandom" | "dev/random" | "dev/null" | "dev/zero") {
+            return PathBuf::from(format!("/{trimmed}"));
+        }
         if trimmed.starts_with("var/mobile") || trimmed.starts_with("tmp") || trimmed.starts_with("private/var/mobile") {
             let rel = trimmed.strip_prefix("private/").unwrap_or(trimmed);
             let p = self.data_root.join(rel);
@@ -1265,6 +1355,11 @@ impl Process64 {
                 self.set_bsd_ok(0);
                 self.record_syscall(pc, num, "kdebug_trace", 0);
             }
+            191 | 192 => {
+                // pathconf / fpathconf
+                self.set_bsd_ok(1024);
+                self.record_syscall(pc, num, "pathconf", 1024);
+            }
             194 => {
                 // getrlimit(resource, rlp)
                 let rlp = self.cpu.st.x[1];
@@ -1484,18 +1579,23 @@ impl Process64 {
             }
             301 => {
                 // __psynch_mutexwait(mutex, mgen, ugen, tid, flags)
+                // Only called when userspace fast-path CAS saw the mutex already held.
+                // Block until the holder calls __psynch_mutexdrop (unless no other thread can run).
                 let mutex = self.cpu.st.x[0];
-                let tid = self.scheduler.current_tid();
-                if let Some(&owner) = self.scheduler.mutex_owners.get(&mutex) {
-                    if owner != tid {
-                        let cur = self.scheduler.current;
-                        self.scheduler.threads[cur].wait = ThreadWait::PsynchMutex { addr: mutex };
-                        self.record_syscall(pc, num, "psynch_mutexwait(block)", mutex as i64);
-                        return;
-                    }
+                let mgen = self.cpu.st.x[1] as u32;
+                let cur = self.scheduler.current;
+                let other_runnable = self
+                    .scheduler
+                    .threads
+                    .iter()
+                    .enumerate()
+                    .any(|(i, t)| i != cur && matches!(t.wait, ThreadWait::Runnable));
+                if other_runnable {
+                    self.scheduler.threads[cur].wait = ThreadWait::PsynchMutex { addr: mutex };
+                    self.record_syscall(pc, num, "psynch_mutexwait(block)", mutex as i64);
+                    return;
                 }
-                self.scheduler.mutex_owners.insert(mutex, tid);
-                self.set_bsd_ok(0);
+                self.set_bsd_ok((mgen & !0xff) as u64);
                 self.record_syscall(pc, num, "psynch_mutexwait", 0);
             }
             302 => {
@@ -1556,6 +1656,25 @@ impl Process64 {
                 // issetugid
                 self.set_bsd_ok(0);
                 self.record_syscall(pc, num, "issetugid", 0);
+            }
+            328 => {
+                // __pthread_kill(thread_port, sig)
+                let sig = self.cpu.st.x[1] as i32;
+                if sig == libc::SIGABRT {
+                    self.exit_code = Some(-6);
+                } else {
+                    self.set_bsd_ok(0);
+                }
+                self.record_syscall(pc, num, "pthread_kill", sig as i64);
+            }
+            329 => {
+                // __pthread_sigmask(how, set, oset)
+                let oset = self.cpu.st.x[2];
+                if oset != 0 {
+                    let _ = self.cpu.mem.write32(oset, 0);
+                }
+                self.set_bsd_ok(0);
+                self.record_syscall(pc, num, "pthread_sigmask", 0);
             }
             334 | 423 => {
                 // __semwait_signal(cond_sem, mutex_sem, timeout, relative, tv_sec, tv_nsec)
@@ -1867,14 +1986,21 @@ impl Process64 {
                     }
                 }
                 // Handle EVFILT_WORKLOOP (-17) thread requests on kevent_id (375):
-                // XNU places full 64-bit kq_id at [kev_addr - 8], 72-byte kevent_qos_s at kev_addr,
-                // and invokes __pthread_wqthread with WQ_FLAG_THREAD_WORKLOOP | WQ_FLAG_THREAD_KEVENT | NEWSPI.
+                // Only spawn when NOTE_WL_THREAD_REQUEST (fflags bit 0) is set and not EV_DELETE/EV_DISABLE.
                 let mut wl_events_to_spawn: Vec<[u8; 72]> = Vec::new();
                 if num == 375 && self.scheduler.bsdthread.wqthread != 0 {
-                    for (idx, (_, filter, flags, _, _, _, _, _, _)) in changes.iter().enumerate() {
-                        if *filter == -17 && (*flags & 0x0001) != 0 && (*flags & 0x0002) == 0 {
+                    for (idx, (_, filter, flags, _, fflags, _, _, _, _)) in changes.iter().enumerate() {
+                        if *filter == -17
+                            && (*flags & 0x0001) != 0
+                            && (*flags & 0x0002) == 0
+                            && (*flags & 0x0008) == 0
+                            && (*fflags & 0x0000_0001) != 0
+                        {
                             if let Some(raw) = raw_changes.get(idx) {
-                                wl_events_to_spawn.push(*raw);
+                                let mut out = *raw;
+                                let out_flags = flags & !(0x0001 | 0x0008 | 0x0200);
+                                out[10..12].copy_from_slice(&out_flags.to_le_bytes());
+                                wl_events_to_spawn.push(out);
                             }
                         }
                     }
@@ -1962,16 +2088,23 @@ impl Process64 {
                 // workq_kernreturn(options, item, affinity, prio)
                 let options = self.cpu.st.x[0] as u32;
                 let item = self.cpu.st.x[1];
+                let affinity = self.cpu.st.x[2];
                 let prio = self.cpu.st.x[3] as u32;
                 const WQOPS_QUEUE_REQTHREADS: u32 = 0x08;
-                const WQOPS_QUEUE_REQTHREADS2: u32 = 0x10;
+                const WQOPS_QUEUE_REQTHREADS2: u32 = 0x20;
                 const WQOPS_THREAD_RETURN: u32 = 0x04;
-                if (options == WQOPS_QUEUE_REQTHREADS || options == WQOPS_QUEUE_REQTHREADS2)
+                if std::env::var_os("IP8_TRACE_WQ").is_some() {
+                    eprintln!(
+                        "[wq] pc={pc:#x} opt={options:#x} item={item:#x} aff={affinity:#x} prio={prio:#x} tid={}",
+                        self.scheduler.current_tid()
+                    );
+                }
+                if matches!(options, WQOPS_QUEUE_REQTHREADS | WQOPS_QUEUE_REQTHREADS2)
                     && self.scheduler.bsdthread.wqthread != 0
                 {
-                    let count = (item as usize).clamp(1, 2);
+                    let count = (if options == WQOPS_QUEUE_REQTHREADS2 { affinity } else { item.max(affinity) } as usize).min(32);
                     let active_wq = self.scheduler.threads.iter().filter(|t| t.is_workq && !matches!(t.wait, ThreadWait::Terminated)).count();
-                    if active_wq < 4 {
+                    if active_wq < 64 {
                         for _ in 0..count {
                             let stack_size: u64 = 512 * 1024;
                             let pthsize = self.scheduler.bsdthread.pthsize.max(16384);
@@ -1989,6 +2122,8 @@ impl Process64 {
                                 st.x[1] = tport as u64;
                                 st.x[2] = base + PAGE_SIZE as u64; // bottom of stack
                                 st.x[3] = 0; // keventlist
+                                // _pthread_wqthread hashes (flags & 0xffff) via ((w - 5) ror 2) <= 7
+                                // into qos_class_t values {0x05, 0x09, 0x11, 0x15, 0x19, 0x21}.
                                 let qos_class: u32 = match prio & 0xffff {
                                     0x05 | 0x09 | 0x11 | 0x15 | 0x19 | 0x21 => prio & 0xffff,
                                     _ => {
@@ -2297,6 +2432,14 @@ impl Process64 {
                 self.cpu.st.x[0] = 0;
                 self.record_syscall(pc, num, "mach_port_extract_member", 0);
             }
+            -41 => {
+                // _kernelrpc_mach_port_guard_trap(task, name, guard, strict)
+                let port = self.cpu.st.x[1] as u32;
+                let guard = self.cpu.st.x[2];
+                self.mach.set_port_context(port, guard);
+                self.cpu.st.x[0] = 0;
+                self.record_syscall(pc, num, "mach_port_guard", port as i64);
+            }
             -26 | -50 => {
                 // mach_reply_port (-26) / thread_get_special_reply_port (-50)
                 let port = self.mach.alloc_port();
@@ -2355,6 +2498,9 @@ impl Process64 {
                     &mut alloc_fn,
                 );
                 self.mmap_cursor = cursor;
+                for (sport, init_val) in self.mach.created_semaphores.drain(..) {
+                    self.scheduler.semaphores.insert(sport, init_val as i32);
+                }
                 if trace_id != 0 {
                     self.record_syscall(pc, trace_id as i64, "mach_msg", trace_remote as i64);
                 }
@@ -2555,6 +2701,75 @@ impl Process64 {
                 let _ = self.cpu.mem.write_bytes(out_ptr, &bytes[..n]);
                 let _ = self.cpu.mem.write8(out_ptr + n as u64, 0);
                 self.cpu.st.x[0] = n as u64;
+                false
+            }
+            10 => {
+                // present_cgbitmap(addr, width, height, bytes_per_row, bitmap_info)
+                let addr = self.cpu.st.x[0];
+                let width = self.cpu.st.x[1] as u32;
+                let height = self.cpu.st.x[2] as u32;
+                let bpr = self.cpu.st.x[3] as usize;
+                let binfo = self.cpu.st.x[4] as u32;
+                let count = (width as usize).saturating_mul(height as usize);
+                if width > 0
+                    && height > 0
+                    && count <= 2048 * 2048
+                    && bpr >= (width as usize) * 4
+                    && bpr <= 16384
+                {
+                    let total_bytes = bpr.saturating_mul(height as usize);
+                    let mut raw = vec![0u8; total_bytes];
+                    if self.cpu.mem.read_bytes(addr, &mut raw).is_ok() {
+                        let byte_order = binfo & 0x7000;
+                        let alpha_info = binfo & 0x1f;
+                        // kCGBitmapByteOrder32Little (0x2000) + First/SkipFirst (2, 4, 6) => [B, G, R, A] in memory
+                        let is_bgra = byte_order == 0x2000 && matches!(alpha_info, 2 | 4 | 6);
+                        // kCGBitmapByteOrder32Big (0x4000) + First/SkipFirst (2, 4, 6) => [A, R, G, B] in memory
+                        let is_argb = byte_order != 0x2000 && matches!(alpha_info, 2 | 4 | 6);
+                        self.framebuffer.resize(count, 0);
+                        for y in 0..height as usize {
+                            let row = &raw[y * bpr..y * bpr + (width as usize) * 4];
+                            let dst_row = &mut self.framebuffer[y * width as usize..(y + 1) * width as usize];
+                            for (dst, px) in dst_row.iter_mut().zip(row.chunks_exact(4)) {
+                                let (r, g, b) = if is_bgra {
+                                    (px[2], px[1], px[0])
+                                } else if is_argb {
+                                    (px[1], px[2], px[3])
+                                } else {
+                                    (px[0], px[1], px[2])
+                                };
+                                *dst = 0xff00_0000
+                                    | ((r as u32) << 16)
+                                    | ((g as u32) << 8)
+                                    | (b as u32);
+                            }
+                        }
+                        self.fb_width = width;
+                        self.fb_height = height;
+                        self.frame_dirty = true;
+                        self.cpu.st.x[0] = 0;
+                        return true;
+                    }
+                }
+                self.cpu.st.x[0] = u64::MAX;
+                false
+            }
+            12 => {
+                // unhook_uikit_main(): restore original 16 bytes of _UIApplicationMain
+                if let Some(hook) = self.uikit_hook.as_mut() {
+                    uikit64::restore_uikit_main(&mut self.cpu.mem, hook);
+                }
+                self.cpu.st.x[0] = 0;
+                false
+            }
+            13 => {
+                // uikit_debug_log(cstr)
+                if std::env::var_os("IP8_TRACE_UIKIT").is_some() {
+                    if let Ok(raw) = self.cpu.mem.read_cstr(self.cpu.st.x[0], 512) {
+                        eprintln!("[uikit64] {}", String::from_utf8_lossy(&raw));
+                    }
+                }
+                self.cpu.st.x[0] = 0;
                 false
             }
             _ => {

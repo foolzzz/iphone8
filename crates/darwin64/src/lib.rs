@@ -5,4 +5,5 @@ pub mod macho;
 pub mod persona;
 pub mod runtime;
 pub mod threads;
+pub mod uikit64;
 pub mod xpc;

@@ -61,6 +61,7 @@ pub struct Thread64 {
     pub stack_base: u64,
     pub stack_size: u64,
     pub is_workq: bool,
+    pub workloop_kq: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -115,6 +116,7 @@ impl Scheduler64 {
             stack_base: 0x0000_0001_6fa0_0000,
             stack_size: 4 * 1024 * 1024,
             is_workq: false,
+            workloop_kq: None,
         };
         Self {
             threads: vec![main],
@@ -155,6 +157,7 @@ impl Scheduler64 {
             stack_base,
             stack_size,
             is_workq,
+            workloop_kq: None,
         });
         tid
     }

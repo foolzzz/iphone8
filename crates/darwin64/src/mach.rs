@@ -134,6 +134,7 @@ pub struct MachState64 {
     pub prefs_cache: HashMap<String, BTreeMap<String, XpcValue>>,
     pub notify_states: HashMap<String, u64>,
     pub iokit: IoKit64,
+    pub created_semaphores: Vec<(u32, u32)>,
 }
 
 impl MachState64 {
@@ -153,7 +154,10 @@ impl MachState64 {
             prefs_cache: HashMap::new(),
             notify_states: HashMap::new(),
             iokit: IoKit64::new(),
+            created_semaphores: Vec::new(),
         };
+        s.notify_states.insert("com.apple.backboardd.orientation".into(), 1);
+        s.notify_states.insert("com.apple.backboardd.unambiguousOrientation".into(), 1);
         s.iokit.init_default_registry(&mut s.next_port);
         s
     }
@@ -275,6 +279,16 @@ impl MachState64 {
     pub fn mk_timer_cancel(&mut self, port: u32) {
         if let Some(t) = self.timers.get_mut(&port) {
             t.deadline = None;
+        }
+    }
+
+    /// Expedites any armed `mk_timer` so an idle `CFRunLoop` wakes immediately on user input.
+    pub fn expedite_timers(&mut self) {
+        let now = Instant::now();
+        for t in self.timers.values_mut() {
+            if t.deadline.is_some() {
+                t.deadline = Some(now);
+            }
         }
     }
 
@@ -420,7 +434,8 @@ impl MachState64 {
             2 => 20, // sender security token
             3 => 52, // audit token
             4 => 60, // context
-            _ => 52,
+            5 => 68, // mac / av
+            _ => 76, // labels / extended
         };
         let aligned_body = (bytes.len() + 3) & !3;
         let total = aligned_body + trailer_len;
@@ -533,6 +548,7 @@ impl MachState64 {
                 local,
                 msgh_id,
                 bits,
+                rcv_size,
                 &req,
                 &ool_blobs,
                 persona,
@@ -626,6 +642,7 @@ impl MachState64 {
         local: u32,
         msgh_id: i32,
         bits: u32,
+        rcv_size: usize,
         req: &[u8],
         ool_blobs: &[Vec<u8>],
         persona: &Iphone8Persona,
@@ -719,9 +736,28 @@ impl MachState64 {
                 };
                 return Some(port_mig_reply(local, 3509, port));
             }
+            (_, 11601) => {
+                // firehose_send_push_and_wait (libdispatch/os_log -> logd):
+                // Return KERN_FAILURE (5) so libdispatch drops the full ring chunk instead of retrying forever.
+                if local == 0 {
+                    return None;
+                }
+                return Some(simple_mig_reply(local, 11701, 5));
+            }
+            (_, 11602) => {
+                // firehose_send_push_async (one-way logd flush)
+                return None;
+            }
             (TASK_PORT, 3418) => {
+                // semaphore_create(task, &semaphore, policy, value)
+                let init_val = read_u32_le(req, 36).unwrap_or(0);
                 let sport = self.alloc_port();
+                self.created_semaphores.push((sport, init_val));
                 return Some(port_mig_reply(local, 3518, sport));
+            }
+            (TASK_PORT, 3419) => {
+                // semaphore_destroy(task, semaphore)
+                return Some(simple_mig_reply(local, 3519, 0));
             }
             (TASK_PORT, 3204) => {
                 // mach_port_allocate(task, right)
@@ -781,6 +817,34 @@ impl MachState64 {
                 rep.extend_from_slice(&p.to_le_bytes());
                 let sz = rep.len() as u32;
                 rep[4..8].copy_from_slice(&sz.to_le_bytes());
+                return Some(rep);
+            }
+            (TASK_PORT, 3402) => {
+                // task_threads(target_task, &act_list, &act_listCnt)
+                // Complex MIG reply (56 bytes on arm64):
+                // 24B hdr + 4B dcount(1) + 16B mach_msg_ool_ports_descriptor_t + 8B NDR + 4B count
+                let count = 1u32;
+                let Some(va) = alloc_vm(mem, 4096) else {
+                    return Some(simple_mig_reply(local, 3502, 3));
+                };
+                let _ = mem.write32(va, THREAD_PORT);
+                let mut rep = Vec::with_capacity(56);
+                rep.extend_from_slice(&(MSGH_BITS_COMPLEX | 0x12).to_le_bytes());
+                rep.extend_from_slice(&56u32.to_le_bytes());
+                rep.extend_from_slice(&local.to_le_bytes());
+                rep.extend_from_slice(&0u32.to_le_bytes());
+                rep.extend_from_slice(&0u32.to_le_bytes());
+                rep.extend_from_slice(&3502i32.to_le_bytes());
+                rep.extend_from_slice(&1u32.to_le_bytes()); // msgh_descriptor_count
+                // mach_msg_ool_ports_descriptor_t (16 bytes on arm64)
+                rep.extend_from_slice(&va.to_le_bytes());
+                rep.push(0);  // deallocate
+                rep.push(0);  // copy
+                rep.push(17); // MACH_MSG_TYPE_PORT_SEND
+                rep.push(2);  // MACH_MSG_OOL_PORTS_DESCRIPTOR
+                rep.extend_from_slice(&count.to_le_bytes());
+                rep.extend_from_slice(&NDR);
+                rep.extend_from_slice(&count.to_le_bytes());
                 return Some(rep);
             }
             (TASK_PORT, 3405) => {
@@ -867,7 +931,7 @@ impl MachState64 {
 
         // 2. Named HLE system services
         if let Some(svc_name) = self.service_ports.get(&remote).cloned() {
-            return self.handle_hle_service(&svc_name, local, msgh_id, bits, req, ool_blobs, persona);
+            return self.handle_hle_service(&svc_name, local, msgh_id, bits, rcv_size, req, ool_blobs, persona);
         }
 
         None
@@ -948,12 +1012,120 @@ impl MachState64 {
         local: u32,
         msgh_id: i32,
         bits: u32,
+        rcv_size: usize,
         req: &[u8],
         ool_blobs: &[Vec<u8>],
         persona: &Iphone8Persona,
     ) -> Option<Vec<u8>> {
+        // XPC connection w00t handshake (0x77303074) sent to an HLE Mach service:
+        // Adopt descriptor #0 (server-side receive port at offset 28) so subsequent XPC messages on that
+        // connection route directly to this HLE service handler.
+        if msgh_id == 0x7730_3074 {
+            let d0 = read_u32_le(req, 28).unwrap_or(0);
+            let d1 = read_u32_le(req, 40).unwrap_or(0);
+            if std::env::var_os("IP8_TRACE_XPC").is_some() {
+                eprintln!("[xpc] w00t svc={svc_name} d0(c2s)={d0} d1(s2c)={d1} local={local}");
+            }
+            if d0 != 0 {
+                self.service_ports.insert(d0, svc_name.to_string());
+            }
+            return None;
+        }
+
+        // BackBoardServices display geometry (iPhone 8: 750x1334 native px @ 2.0x = 375x667 pt)
+        if svc_name.contains("backboard.display") {
+            if local == 0 {
+                return None;
+            }
+            if msgh_id == 6_001_000 {
+                let mut rep = simple_mig_reply(local, 6_001_100, 0);
+                rep.extend_from_slice(&1u32.to_le_bytes());
+                let sz = rep.len() as u32;
+                rep[4..8].copy_from_slice(&sz.to_le_bytes());
+                return Some(rep);
+            }
+            if matches!(msgh_id, 6_001_003 | 6_001_004) {
+                let mut rep = simple_mig_reply(local, msgh_id + 100, 0);
+                for scalar in [750.0f32, 1334.0f32, 2.0f32, 0.0f32] {
+                    rep.extend_from_slice(&scalar.to_le_bytes());
+                }
+                let sz = rep.len() as u32;
+                rep[4..8].copy_from_slice(&sz.to_le_bytes());
+                return Some(rep);
+            }
+        }
+
+        // CoreAnimation render server (com.apple.CARenderServer)
+        if svc_name.contains("CARenderServer") {
+            if local == 0 {
+                return None;
+            }
+            if matches!(msgh_id, 40202 | 40203) {
+                // _XRegisterClient / _XRegisterClientOptions -> 56-byte complex reply:
+                // 40B port_mig_reply + 8B NDR + u32 client_id + u32 seed
+                let client_port = self.alloc_port();
+                self.service_ports.insert(client_port, "com.apple.CARenderServer".into());
+                let mut rep = port_mig_reply(local, msgh_id + 100, client_port);
+                rep.extend_from_slice(&NDR);
+                rep.extend_from_slice(&1u32.to_le_bytes()); // client_id
+                rep.extend_from_slice(&1u32.to_le_bytes()); // seed
+                let sz = rep.len() as u32;
+                rep[4..8].copy_from_slice(&sz.to_le_bytes());
+                return Some(rep);
+            }
+            if rcv_size == 48 {
+                let port = self.alloc_port();
+                self.service_ports.insert(port, "com.apple.CARenderServer".into());
+                return Some(port_mig_reply(local, msgh_id.wrapping_add(100), port));
+            }
+            let target_len = if rcv_size >= 44 && rcv_size <= 512 {
+                (rcv_size - 8) & !3
+            } else {
+                36
+            };
+            let mut rep = simple_mig_reply(local, msgh_id.wrapping_add(100), 0);
+            rep.resize(target_len.max(36), 0);
+            if rep.len() >= 40 {
+                rep[36..40].copy_from_slice(&1u32.to_le_bytes());
+            }
+            let sz = rep.len() as u32;
+            rep[4..8].copy_from_slice(&sz.to_le_bytes());
+            return Some(rep);
+        }
+
+        // notifyd (com.apple.system.notification_center)
+        if svc_name.contains("notification_center") {
+            if local == 0 {
+                return None;
+            }
+            let target_len = if rcv_size >= 44 && rcv_size <= 256 {
+                (rcv_size - 8) & !3
+            } else {
+                36
+            };
+            let mut rep = simple_mig_reply(local, msgh_id.wrapping_add(100), 0);
+            rep.resize(target_len.max(36), 0);
+            // notify_get_state (0x4b49d91 / 78945681): return orientation=1 state where queried
+            if msgh_id == 78_945_681 && rep.len() >= 44 {
+                rep[36..44].copy_from_slice(&1u64.to_le_bytes());
+            } else if rep.len() >= 40 {
+                // register/check calls return status=0 and non-zero token
+                rep[36..40].copy_from_slice(&1u32.to_le_bytes());
+            }
+            let sz = rep.len() as u32;
+            rep[4..8].copy_from_slice(&sz.to_le_bytes());
+            return Some(rep);
+        }
+
         let xpc_payload = extract_xpc_payload(req, bits, ool_blobs);
         if let Some((ver, XpcValue::Dictionary(dict))) = xpc_payload.and_then(decode_xpc_message) {
+            if std::env::var_os("IP8_TRACE_XPC").is_some() {
+                let keys: Vec<&String> = dict.keys().collect();
+                eprintln!(
+                    "[xpc] req svc={svc_name} msgh_id=0x{:x} local={local} rcv_size={rcv_size} keys={keys:?}",
+                    msgh_id as u32
+                );
+            }
             if svc_name.contains("cfprefsd") {
                 return Some(self.handle_cfprefsd(local, msgh_id, ver, &dict));
             }
@@ -984,7 +1156,14 @@ impl MachState64 {
         }
 
         if local != 0 {
-            Some(simple_mig_reply(local, msgh_id.wrapping_add(100), 0))
+            let mut rep = simple_mig_reply(local, msgh_id.wrapping_add(100), 0);
+            if rcv_size >= 44 && rcv_size <= 512 {
+                let target_len = (rcv_size - 8) & !3;
+                rep.resize(target_len.max(36), 0);
+                let sz = rep.len() as u32;
+                rep[4..8].copy_from_slice(&sz.to_le_bytes());
+            }
+            Some(rep)
         } else {
             None
         }
@@ -1181,11 +1360,11 @@ pub fn build_xpc_mach_reply(
         0x2000_0000 | (req_msgh_id as u32 & 0x0fff_ffff)
     };
     let mut rep = Vec::with_capacity(28 + ports.len() * 12 + payload.len());
-    let bits = if ports.is_empty() { 0x12u32 } else { MSGH_BITS_COMPLEX | 0x12u32 };
+    let bits = if ports.is_empty() { 0x1200u32 } else { MSGH_BITS_COMPLEX | 0x1200u32 };
     rep.extend_from_slice(&bits.to_le_bytes());
     rep.extend_from_slice(&0u32.to_le_bytes()); // patched below
-    rep.extend_from_slice(&local_port.to_le_bytes());
-    rep.extend_from_slice(&0u32.to_le_bytes());
+    rep.extend_from_slice(&0u32.to_le_bytes()); // msgh_remote_port
+    rep.extend_from_slice(&local_port.to_le_bytes()); // msgh_local_port
     rep.extend_from_slice(&0u32.to_le_bytes());
     rep.extend_from_slice(&reply_id.to_le_bytes());
     if !ports.is_empty() {
@@ -1206,9 +1385,9 @@ pub fn build_xpc_mach_reply(
 
 pub fn simple_mig_reply(local_port: u32, reply_id: i32, ret_code: u32) -> Vec<u8> {
     let mut rep = vec![0u8; 36];
-    rep[0..4].copy_from_slice(&0x12u32.to_le_bytes());
+    rep[0..4].copy_from_slice(&0x1200u32.to_le_bytes());
     rep[4..8].copy_from_slice(&36u32.to_le_bytes());
-    rep[8..12].copy_from_slice(&local_port.to_le_bytes());
+    rep[12..16].copy_from_slice(&local_port.to_le_bytes());
     rep[20..24].copy_from_slice(&reply_id.to_le_bytes());
     rep[24..32].copy_from_slice(&NDR);
     rep[32..36].copy_from_slice(&ret_code.to_le_bytes());
@@ -1217,9 +1396,9 @@ pub fn simple_mig_reply(local_port: u32, reply_id: i32, ret_code: u32) -> Vec<u8
 
 pub fn port_mig_reply(local_port: u32, reply_id: i32, port: u32) -> Vec<u8> {
     let mut rep = vec![0u8; 40];
-    rep[0..4].copy_from_slice(&(MSGH_BITS_COMPLEX | 0x12).to_le_bytes());
+    rep[0..4].copy_from_slice(&(MSGH_BITS_COMPLEX | 0x1200).to_le_bytes());
     rep[4..8].copy_from_slice(&40u32.to_le_bytes());
-    rep[8..12].copy_from_slice(&local_port.to_le_bytes());
+    rep[12..16].copy_from_slice(&local_port.to_le_bytes());
     rep[20..24].copy_from_slice(&reply_id.to_le_bytes());
     rep[24..28].copy_from_slice(&1u32.to_le_bytes());
     rep[28..32].copy_from_slice(&port.to_le_bytes());
