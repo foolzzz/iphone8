@@ -12,6 +12,7 @@ private func runSelfTest() -> Int32 {
     let report: [String: Any] = [
         "ok": ok,
         "a64cpu_self_test": cpuOk,
+        "jit_active": ip8_jit_is_active(),
         "guest_bundled": hasGuest,
         "persona": personaJSON,
         "storage_root": iPhone8Session.storageRoot.path,

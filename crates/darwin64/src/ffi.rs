@@ -6,9 +6,12 @@ use std::ffi::{c_char, c_void, CStr, OsStr};
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::ptr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 static SESSION: Mutex<Option<Process64>> = Mutex::new(None);
+static LAST_JIT_BLOCKS: AtomicU64 = AtomicU64::new(0);
+static LAST_JIT_RETIRED: AtomicU64 = AtomicU64::new(0);
 
 pub type FrameCallback = extern "C" fn(*mut c_void, *const u32, u32, u32, u64);
 
@@ -114,8 +117,11 @@ pub unsafe extern "C" fn ip8_session_open(
     };
     let fw = cstr_to_path(firmware_root);
     let data = cstr_to_path(data_root).unwrap_or_else(|| PathBuf::from("/tmp/iphone8-data"));
-    match Process64::load(&bin, "/Applications/iPhone8Home.app/iPhone8Home", &[], fw.as_deref(), &data) {
+    let guest_exec = crate::uikit64::derive_guest_exec_path(&bin, fw.as_deref());
+    match Process64::load(&bin, &guest_exec, &[], fw.as_deref(), &data) {
         Ok(proc) => {
+            LAST_JIT_BLOCKS.store(0, Ordering::Relaxed);
+            LAST_JIT_RETIRED.store(0, Ordering::Relaxed);
             *SESSION.lock().unwrap() = Some(proc);
             true
         }
@@ -155,8 +161,14 @@ pub unsafe extern "C" fn ip8_session_step(
             write_cstr(error, error_cap, &format!("undefined AArch64 instruction {word:#010x} at {pc:#x}"));
             return -1;
         }
+        Stop::Brk(imm) => {
+            write_cstr(error, error_cap, &format!("guest trap BRK #{imm} at {:#x}", proc.cpu.st.pc));
+            return -1;
+        }
         _ => {}
     }
+    LAST_JIT_BLOCKS.store(proc.cpu.jit_compiled_blocks() as u64, Ordering::Relaxed);
+    LAST_JIT_RETIRED.store(proc.cpu.jit_retired_instructions(), Ordering::Relaxed);
     if proc.frame_dirty {
         proc.frame_dirty = false;
         if let Some(cb) = callback {
@@ -197,6 +209,21 @@ pub extern "C" fn ip8_session_set_battery(percent: i32) {
 #[no_mangle]
 pub extern "C" fn ip8_session_close() {
     *SESSION.lock().unwrap() = None;
+}
+
+#[no_mangle]
+pub extern "C" fn ip8_jit_is_active() -> bool {
+    Cpu::new().jit_enabled()
+}
+
+#[no_mangle]
+pub extern "C" fn ip8_session_jit_blocks() -> u64 {
+    LAST_JIT_BLOCKS.load(Ordering::Relaxed)
+}
+
+#[no_mangle]
+pub extern "C" fn ip8_session_jit_retired() -> u64 {
+    LAST_JIT_RETIRED.load(Ordering::Relaxed)
 }
 
 /// Runs a bounded real-firmware dyld probe on a stock iPhone 8 binary and writes a formatted report.

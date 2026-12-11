@@ -18,6 +18,9 @@ void ip8_session_touch(uint32_t phase, float x, float y);
 void ip8_session_home(void);
 void ip8_session_set_battery(int32_t percent);
 void ip8_session_close(void);
+bool ip8_jit_is_active(void);
+uint64_t ip8_session_jit_blocks(void);
+uint64_t ip8_session_jit_retired(void);
 bool ip8_probe_stock_binary(const char *firmware_root, const char *data_root,
                             const char *guest_binary_path, uint64_t budget,
                             char *out, size_t capacity);

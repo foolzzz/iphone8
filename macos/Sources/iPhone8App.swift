@@ -12,11 +12,51 @@ final class iPhone8AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
 }
 
-final class iPhone8Session: ObservableObject {
+struct iPhone8GuestApp: Identifiable, Equatable {
+    let id: String
+    let title: String
+    let guestPath: String?
+}
+
+final class iPhone8Session: ObservableObject, @unchecked Sendable {
     static let shared = iPhone8Session()
+
+    static let guestApps: [iPhone8GuestApp] = [
+        iPhone8GuestApp(
+            id: "ftminternal",
+            title: "工程诊断菜单 (FTMInternal-4)",
+            guestPath: "/Applications/FTMInternal-4.app/FTMInternal-4"
+        ),
+        iPhone8GuestApp(
+            id: "fieldtest",
+            title: "基带场测 (FieldTest)",
+            guestPath: "/Applications/FieldTest.app/FieldTest"
+        ),
+        iPhone8GuestApp(
+            id: "iadoptout",
+            title: "广告诊断台 (iAdOptOut)",
+            guestPath: "/Applications/iAdOptOut.app/iAdOptOut"
+        ),
+        iPhone8GuestApp(
+            id: "printcenter",
+            title: "打印中心 (Print Center)",
+            guestPath: "/Applications/Print Center.app/Print Center"
+        ),
+        iPhone8GuestApp(
+            id: "builtin",
+            title: "内置 A11 诊断面板",
+            guestPath: nil
+        ),
+    ]
 
     @Published private(set) var framesPerSecond = 0
     @Published private(set) var executedInstructions: UInt64 = 0
+    @Published private(set) var jitActive = ip8_jit_is_active()
+    @Published private(set) var jitBlocks: UInt64 = 0
+    @Published private(set) var jitRetired: UInt64 = 0
+    @Published private(set) var activeAppID = "ftminternal"
+    @Published private(set) var activeAppTitle = "工程诊断菜单 (FTMInternal-4)"
+    @Published private(set) var activeAppPath = "/Applications/FTMInternal-4.app/FTMInternal-4"
     @Published private(set) var firmwareReady = false
     @Published private(set) var sharedCacheReady = false
     @Published private(set) var personaSummary = "iPhone 8 (iPhone10,1 · D20AP · A11)"
@@ -29,6 +69,7 @@ final class iPhone8Session: ObservableObject {
 
     private let colorSpace = CGColorSpaceCreateDeviceRGB()
     private let frameLock = NSLock()
+    private var sessionGeneration: UInt64 = 0
     private var running = false
     private var workerThread: Thread?
     private var frameCount = 0
@@ -64,22 +105,18 @@ final class iPhone8Session: ObservableObject {
         try? FileManager.default.createDirectory(at: dataRoot, withIntermediateDirectories: true)
         try? FileManager.default.createDirectory(at: diagnosticsDir, withIntermediateDirectories: true)
         refreshPersona()
+        jitActive = ip8_jit_is_active()
 
-        guard let guestURL = Bundle.main.url(forResource: "iphone8_ui", withExtension: nil) else {
-            errorMessage = "应用包缺少 arm64-apple-ios11.0 来宾二进制 iphone8_ui"
-            return
+        let initialQuery = ProcessInfo.processInfo.environment["IP8_APP"] ?? ""
+        if !initialQuery.isEmpty {
+            launchByQuery(initialQuery)
+        } else if firmwareReady && sharedCacheReady,
+                  let stockDefault = Self.guestApps.first(where: { $0.id == "ftminternal" }),
+                  hostBinaryURL(for: stockDefault) != nil {
+            launchApp(stockDefault)
+        } else if let builtin = Self.guestApps.last {
+            launchApp(builtin)
         }
-
-        var errBuf = [CChar](repeating: 0, count: 512)
-        let fwPath = firmwareReady ? firmwareRoot.path : ""
-        guard ip8_session_open(guestURL.path, fwPath, dataRoot.path, &errBuf, errBuf.count) else {
-            errorMessage = String(cString: errBuf)
-            return
-        }
-
-        running = true
-        setKeepAwake(true)
-        updateHostBattery()
 
         NotificationCenter.default.addObserver(
             forName: NSApplication.willTerminateNotification, object: nil, queue: .main
@@ -87,20 +124,97 @@ final class iPhone8Session: ObservableObject {
             iPhone8Session.shared.stop()
         }
 
-        let thread = Thread { [self] in
-            self.runWorkerLoop()
-        }
-        thread.name = "iPhone8 AArch64 Guest"
-        thread.qualityOfService = .userInteractive
-        workerThread = thread
-        thread.start()
-
         if ProcessInfo.processInfo.environment["IP8_CAPTURE"] == "1" {
             startCapture()
         }
         if let script = ProcessInfo.processInfo.environment["IP8_SCRIPT"], !script.isEmpty {
             runScript(script)
         }
+    }
+
+    func hostBinaryURL(for app: iPhone8GuestApp) -> URL? {
+        if let guestPath = app.guestPath {
+            let trimmed = guestPath.hasPrefix("/") ? String(guestPath.dropFirst()) : guestPath
+            let url = firmwareRoot.appendingPathComponent(trimmed)
+            return FileManager.default.isExecutableFile(atPath: url.path) ? url : nil
+        }
+        return Bundle.main.url(forResource: "iphone8_ui", withExtension: nil)
+    }
+
+    @MainActor
+    func launchByQuery(_ rawQuery: String) {
+        let q = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = q.lowercased()
+        if let matched = Self.guestApps.first(where: {
+            $0.id.lowercased() == lower
+                || $0.title.lowercased() == lower
+                || ($0.guestPath?.lowercased() == lower)
+                || ($0.guestPath?.lowercased().contains(lower) == true)
+        }) {
+            launchApp(matched)
+            return
+        }
+        if q.hasPrefix("/Applications/") {
+            let name = URL(fileURLWithPath: q).lastPathComponent
+            let custom = iPhone8GuestApp(id: name.lowercased(), title: "\(name) (原版 15G77)", guestPath: q)
+            launchApp(custom)
+            return
+        }
+        if let builtin = Self.guestApps.last {
+            launchApp(builtin)
+        }
+    }
+
+    @MainActor
+    func launchApp(_ app: iPhone8GuestApp) {
+        guard let binaryURL = hostBinaryURL(for: app) else {
+            errorMessage = "未找到可执行文件：\(app.guestPath ?? "iphone8_ui")"
+            return
+        }
+        var errBuf = [CChar](repeating: 0, count: 512)
+        let fwPath = firmwareReady ? firmwareRoot.path : ""
+
+        frameLock.lock()
+        sessionGeneration &+= 1
+        frameLock.unlock()
+
+        image = nil
+        errorMessage = nil
+        frameCount = 0
+        framesPerSecond = 0
+        executedInstructions = 0
+        jitBlocks = 0
+        jitRetired = 0
+        if let layer = displayLayer {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            layer.contents = nil
+            CATransaction.commit()
+        }
+
+        guard ip8_session_open(binaryURL.path, fwPath, dataRoot.path, &errBuf, errBuf.count) else {
+            errorMessage = String(cString: errBuf)
+            return
+        }
+
+        activeAppID = app.id
+        activeAppTitle = app.title
+        activeAppPath = app.guestPath ?? "bundled://iphone8_ui"
+        updateHostBattery()
+
+        if !running || workerThread == nil || workerThread?.isFinished == true {
+            running = true
+            setKeepAwake(true)
+            let thread = Thread { [self] in
+                self.runWorkerLoop()
+            }
+            thread.name = "iPhone8 AArch64 Guest"
+            thread.stackSize = 8 * 1024 * 1024
+            thread.qualityOfService = .userInteractive
+            workerThread = thread
+            thread.start()
+        }
+        showToast("已切换：\(app.title)")
     }
 
     func stop() {
@@ -219,10 +333,20 @@ final class iPhone8Session: ObservableObject {
         }
         var err = [CChar](repeating: 0, count: 512)
         while running {
+            frameLock.lock()
+            let genBefore = sessionGeneration
+            frameLock.unlock()
             let t0 = ProcessInfo.processInfo.systemUptime
-            let rc = ip8_session_step(15_000_000, cb, ctx, &err, err.count)
+            let rc = ip8_session_step(25_000_000, cb, ctx, &err, err.count)
+            frameLock.lock()
+            let genAfter = sessionGeneration
+            frameLock.unlock()
+            if genBefore != genAfter {
+                continue
+            }
             if rc < 0 {
                 let msg = String(cString: err)
+                fputs("[iPhone8] step error: \(msg)\n", stderr)
                 DispatchQueue.main.async { self.errorMessage = msg }
                 return
             }
@@ -235,6 +359,9 @@ final class iPhone8Session: ObservableObject {
     }
 
     private func handleFrame(_ pixels: UnsafePointer<UInt32>, width: Int, height: Int, executed: UInt64) {
+        frameLock.lock()
+        let gen = sessionGeneration
+        frameLock.unlock()
         let byteCount = width * height * 4
         let copy = Data(bytes: pixels, count: byteCount)
         guard let provider = CGDataProvider(data: copy as CFData) else { return }
@@ -253,9 +380,17 @@ final class iPhone8Session: ObservableObject {
             CATransaction.flush()
         }
 
+        let blocks = ip8_session_jit_blocks()
+        let retired = ip8_session_jit_retired()
         DispatchQueue.main.async {
+            self.frameLock.lock()
+            let currentGen = self.sessionGeneration
+            self.frameLock.unlock()
+            guard gen == currentGen else { return }
             self.image = frame
             self.executedInstructions = executed
+            self.jitBlocks = blocks
+            self.jitRetired = retired
             self.frameCount += 1
             self.totalFrames += 1
             let dt = Date().timeIntervalSince(self.frameWindow)
@@ -282,11 +417,17 @@ final class iPhone8Session: ObservableObject {
             "model": "D20AP",
             "firmware_ready": firmwareReady,
             "shared_cache_ready": sharedCacheReady,
+            "active_app": activeAppPath,
+            "active_app_title": activeAppTitle,
+            "jit_active": jitActive,
+            "jit_blocks": jitBlocks,
+            "jit_retired_instructions": jitRetired,
             "fps": framesPerSecond,
             "frames": totalFrames,
             "executed_instructions": executedInstructions,
             "script_done": scriptDone,
             "script_error": scriptError,
+            "error": errorMessage ?? "",
         ]
         if let data = try? JSONSerialization.data(withJSONObject: status, options: [.prettyPrinted, .sortedKeys]) {
             try? data.write(to: diagnosticsDir.appendingPathComponent("status.json"), options: .atomic)
@@ -326,6 +467,11 @@ final class iPhone8Session: ObservableObject {
                     }
                 case "home":
                     self.pressHome()
+                case "launch":
+                    let target = parts.last ?? ""
+                    DispatchQueue.main.sync {
+                        self.launchByQuery(target)
+                    }
                 case "capture":
                     let name = parts.last ?? "frame"
                     DispatchQueue.main.sync {
@@ -438,6 +584,15 @@ struct iPhone8App: App {
         .windowResizability(.contentSize)
         .commands {
             CommandMenu("iPhone 8") {
+                Menu("切换原版 iOS 11 应用") {
+                    ForEach(iPhone8Session.guestApps) { app in
+                        Button(app.title) {
+                            session.launchApp(app)
+                        }
+                        .disabled(session.hostBinaryURL(for: app) == nil)
+                    }
+                }
+                Divider()
                 Button("Touch ID 主屏幕按钮") { session.pressHome() }
                     .keyboardShortcut("h", modifiers: [.command, .shift])
                 Button("截屏并复制到剪贴板") { session.saveScreenshot() }
@@ -465,18 +620,54 @@ struct iPhone8ChassisView: View {
             VStack(spacing: 10) {
                 HStack(spacing: 8) {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("iPhone 8")
-                            .font(.headline)
-                            .foregroundStyle(.white)
+                        HStack(spacing: 6) {
+                            Text("iPhone 8")
+                                .font(.headline)
+                                .foregroundStyle(.white)
+                            Text(session.jitActive ? "JIT \(session.jitBlocks)块" : "解释器")
+                                .font(.caption2.monospacedDigit().weight(.semibold))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 1.5)
+                                .background(
+                                    (session.jitActive ? Color.green : Color.gray).opacity(0.24),
+                                    in: Capsule()
+                                )
+                                .foregroundStyle(session.jitActive ? .green : .secondary)
+                        }
                         Text(session.personaSummary)
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                     }
                     Spacer()
-                    Text("\(session.framesPerSecond) fps")
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                    Text(String(format: "%.1fM ARM64", Double(session.executedInstructions) / 1_000_000.0))
+                    Menu {
+                        ForEach(iPhone8Session.guestApps) { app in
+                            Button {
+                                session.launchApp(app)
+                            } label: {
+                                if app.id == session.activeAppID {
+                                    Label(app.title, systemImage: "checkmark")
+                                } else {
+                                    Text(app.title)
+                                }
+                            }
+                            .disabled(session.hostBinaryURL(for: app) == nil)
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "square.grid.2x2")
+                            Text(session.activeAppTitle)
+                                .lineLimit(1)
+                        }
+                        .font(.caption2.weight(.medium))
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(Color.white.opacity(0.12), in: Capsule())
+                        .foregroundStyle(.white)
+                    }
+                    .menuStyle(.borderlessButton)
+                    .fixedSize()
+                    .help("切换原版 iOS 11 应用")
+                    Text(String(format: "%.0fM", Double(session.executedInstructions) / 1_000_000.0))
                         .font(.caption2.monospacedDigit().weight(.semibold))
                         .padding(.horizontal, 6)
                         .padding(.vertical, 2)
