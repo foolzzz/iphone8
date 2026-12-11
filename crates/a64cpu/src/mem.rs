@@ -377,6 +377,71 @@ impl Memory {
         self.find_vma_index(addr).is_some()
     }
 
+    pub fn is_range_free(&self, addr: u64, len: u64) -> bool {
+        if len == 0 {
+            return true;
+        }
+        let Ok((start, end)) = align_range(addr, len) else {
+            return false;
+        };
+        let idx = self.vmas.partition_point(|v| v.end <= start);
+        idx >= self.vmas.len() || self.vmas[idx].start >= end
+    }
+
+    pub fn find_free_range(
+        &self,
+        cursor: u64,
+        min_addr: u64,
+        max_addr: u64,
+        len: u64,
+        align_mask: u64,
+    ) -> Option<u64> {
+        let aligned = len.max(1).checked_add(PAGE_MASK)? & !PAGE_MASK;
+        let mask = align_mask | PAGE_MASK;
+        let scan = |from: u64, limit: u64| -> Option<u64> {
+            let mut cand = from.checked_add(mask)? & !mask;
+            let mut idx = self.vmas.partition_point(|v| v.end <= cand);
+            loop {
+                let cand_end = cand.checked_add(aligned)?;
+                if cand_end > limit {
+                    return None;
+                }
+                if idx >= self.vmas.len() || self.vmas[idx].start >= cand_end {
+                    return Some(cand);
+                }
+                cand = self.vmas[idx].end.checked_add(mask)? & !mask;
+                while idx < self.vmas.len() && self.vmas[idx].end <= cand {
+                    idx += 1;
+                }
+            }
+        };
+        let start = cursor.max(min_addr);
+        if let Some(va) = scan(start, max_addr) {
+            return Some(va);
+        }
+        if start > min_addr {
+            return scan(min_addr, max_addr);
+        }
+        None
+    }
+
+    pub fn alloc_anon_range(
+        &mut self,
+        cursor: &mut u64,
+        min_addr: u64,
+        max_addr: u64,
+        len: u64,
+        align_mask: u64,
+        prot: u8,
+    ) -> Option<u64> {
+        let aligned = len.max(1).checked_add(PAGE_MASK)? & !PAGE_MASK;
+        let va = self.find_free_range(*cursor, min_addr, max_addr, aligned, align_mask)?;
+        self.map_anon(va, aligned, prot).ok()?;
+        let next = va.saturating_add(aligned).saturating_add(PAGE_SIZE as u64);
+        *cursor = if next >= max_addr { min_addr } else { next };
+        Some(va)
+    }
+
     pub fn resident_pages(&self) -> usize {
         self.resident.len()
     }
@@ -880,5 +945,45 @@ mod tests {
         assert_eq!(mem.read64(0x2_0000_0000).unwrap(), 0xcafe_babe_dead_beef);
         assert_eq!(mem.read8(0x2_0000_0008).unwrap(), 0x01);
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn test_alloc_anon_range_skips_partial_hole_and_wraps() {
+        let mut mem = Memory::new();
+        let min_addr = 0x2_0000_0000u64;
+        let max_addr = min_addr + (PAGE_SIZE as u64) * 16;
+
+        // Place a live page at offset +1 page (leaving a 1-page hole at min_addr).
+        let live_va = min_addr + PAGE_SIZE as u64;
+        mem.map_anon(live_va, PAGE_SIZE as u64, PROT_R | PROT_W).unwrap();
+        mem.write64(live_va, 0x1234_5678_9abc_def0).unwrap();
+
+        assert!(!mem.is_range_free(min_addr, (PAGE_SIZE * 4) as u64));
+        assert!(mem.is_range_free(min_addr, PAGE_SIZE as u64));
+
+        // Request 4 pages starting from min_addr: must skip past live_va and leave live_va intact.
+        let mut cursor = min_addr;
+        let va = mem
+            .alloc_anon_range(&mut cursor, min_addr, max_addr, (PAGE_SIZE * 4) as u64, 0, PROT_R | PROT_W)
+            .expect("allocate 4 pages past 1-page hole");
+        assert!(va >= live_va + PAGE_SIZE as u64);
+        assert_eq!(mem.read64(live_va).unwrap(), 0x1234_5678_9abc_def0);
+        mem.unmap(va, (PAGE_SIZE * 4) as u64);
+
+        // Wrap-around test: repeatedly allocate and unmap >2x the entire [min_addr, max_addr) span.
+        let span = max_addr - min_addr;
+        let chunk = (PAGE_SIZE * 4) as u64;
+        let mut total_alloc = 0u64;
+        while total_alloc < span * 3 {
+            let addr = mem
+                .alloc_anon_range(&mut cursor, min_addr, max_addr, chunk, 0, PROT_R | PROT_W)
+                .expect("wrap-around allocation should recycle unmapped space");
+            assert!(addr >= min_addr && addr + chunk <= max_addr);
+            mem.write64(addr, total_alloc).unwrap();
+            assert_eq!(mem.read64(live_va).unwrap(), 0x1234_5678_9abc_def0);
+            mem.unmap(addr, chunk);
+            total_alloc += chunk;
+        }
+        assert_eq!(mem.resident_pages(), 1);
     }
 }

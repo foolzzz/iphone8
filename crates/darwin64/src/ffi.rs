@@ -104,10 +104,11 @@ pub unsafe extern "C" fn ip8_persona_json(
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn ip8_session_open(
+pub unsafe extern "C" fn ip8_session_open_ex(
     guest_binary: *const c_char,
     firmware_root: *const c_char,
     data_root: *const c_char,
+    start_unlocked: bool,
     error: *mut c_char,
     error_cap: usize,
 ) -> bool {
@@ -119,7 +120,8 @@ pub unsafe extern "C" fn ip8_session_open(
     let data = cstr_to_path(data_root).unwrap_or_else(|| PathBuf::from("/tmp/iphone8-data"));
     let guest_exec = crate::uikit64::derive_guest_exec_path(&bin, fw.as_deref());
     match Process64::load(&bin, &guest_exec, &[], fw.as_deref(), &data) {
-        Ok(proc) => {
+        Ok(mut proc) => {
+            proc.start_unlocked = start_unlocked;
             LAST_JIT_BLOCKS.store(0, Ordering::Relaxed);
             LAST_JIT_RETIRED.store(0, Ordering::Relaxed);
             *SESSION.lock().unwrap() = Some(proc);
@@ -130,6 +132,17 @@ pub unsafe extern "C" fn ip8_session_open(
             false
         }
     }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn ip8_session_open(
+    guest_binary: *const c_char,
+    firmware_root: *const c_char,
+    data_root: *const c_char,
+    error: *mut c_char,
+    error_cap: usize,
+) -> bool {
+    ip8_session_open_ex(guest_binary, firmware_root, data_root, false, error, error_cap)
 }
 
 /// Runs up to `budget` AArch64 instructions; invokes `callback` if the guest presented a frame.
@@ -154,7 +167,14 @@ pub unsafe extern "C" fn ip8_session_step(
     }
     match stop {
         Stop::Fault(f) => {
-            write_cstr(error, error_cap, &format!("guest memory fault at {:#x} ({:?})", f.addr, f.access));
+            write_cstr(
+                error,
+                error_cap,
+                &format!(
+                    "guest memory fault at {:#x} ({:?}) pc={:#x} lr={:#x}",
+                    f.addr, f.access, proc.cpu.st.pc, proc.cpu.st.x[30]
+                ),
+            );
             return -1;
         }
         Stop::Undefined { pc, word } => {
@@ -203,6 +223,23 @@ pub extern "C" fn ip8_session_home() {
 pub extern "C" fn ip8_session_set_battery(percent: i32) {
     if let Some(proc) = SESSION.lock().unwrap().as_mut() {
         proc.battery_percent = percent.clamp(0, 100);
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn ip8_session_take_launch_request(
+    out: *mut c_char,
+    capacity: usize,
+) -> bool {
+    let mut guard = SESSION.lock().unwrap();
+    let Some(proc) = guard.as_mut() else {
+        return false;
+    };
+    if let Some(app) = proc.pending_launch_app.take() {
+        write_cstr(out, capacity, &app);
+        true
+    } else {
+        false
     }
 }
 

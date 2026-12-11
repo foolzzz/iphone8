@@ -71,6 +71,8 @@ pub struct Process64 {
     pub fb_height: u32,
     pub frame_dirty: bool,
     pub battery_percent: i32,
+    pub start_unlocked: bool,
+    pub pending_launch_app: Option<String>,
     pub scheduler: Scheduler64,
     pub mach: MachState64,
     pub uikit_hook: Option<UiKitHookState>,
@@ -261,6 +263,8 @@ impl Process64 {
             fb_height: 0,
             frame_dirty: false,
             battery_percent: 100,
+            start_unlocked: false,
+            pending_launch_app: None,
             scheduler,
             mach,
             uikit_hook,
@@ -366,17 +370,7 @@ impl Process64 {
         let now = Instant::now();
         let mut cursor = self.mmap_cursor;
         let mut alloc_fn = |mem: &mut Memory, size: u64| -> Option<u64> {
-            let aligned = ((size.max(1) as usize) + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
-            let mut base = (cursor + (PAGE_SIZE as u64 - 1)) & !((PAGE_SIZE as u64) - 1);
-            while base < MMAP_LIMIT && mem.is_mapped(base) {
-                base += PAGE_SIZE as u64;
-            }
-            if base + (aligned as u64) >= MMAP_LIMIT {
-                return None;
-            }
-            cursor = base + aligned as u64 + PAGE_SIZE as u64;
-            mem.map_anon(base, aligned as u64, PROT_R | PROT_W).ok()?;
-            Some(base)
+            mem.alloc_anon_range(&mut cursor, MMAP_START, MMAP_LIMIT, size, 0, PROT_R | PROT_W)
         };
 
         for idx in 0..self.scheduler.threads.len() {
@@ -432,18 +426,29 @@ impl Process64 {
                         self.scheduler.threads[idx].state.set_carry(true);
                     }
                 }
-                ThreadWait::Semaphore { port, deadline } => {
+                ThreadWait::Semaphore {
+                    port,
+                    deadline,
+                    bsd_errno,
+                } => {
                     if let Some(cnt) = self.scheduler.semaphores.get_mut(&port) {
                         if *cnt > 0 {
                             *cnt -= 1;
                             self.scheduler.threads[idx].wait = ThreadWait::Runnable;
                             self.scheduler.threads[idx].state.x[0] = 0;
+                            self.scheduler.threads[idx].state.set_carry(false);
                             continue;
                         }
                     }
                     if deadline.is_some_and(|dl| now >= dl) {
                         self.scheduler.threads[idx].wait = ThreadWait::Runnable;
-                        self.scheduler.threads[idx].state.x[0] = 49; // KERN_OPERATION_TIMED_OUT
+                        if bsd_errno {
+                            self.scheduler.threads[idx].state.x[0] = libc::ETIMEDOUT as u64;
+                            self.scheduler.threads[idx].state.set_carry(true);
+                        } else {
+                            self.scheduler.threads[idx].state.x[0] = 49; // KERN_OPERATION_TIMED_OUT
+                            self.scheduler.threads[idx].state.set_carry(false);
+                        }
                     }
                 }
                 ThreadWait::Kevent {
@@ -499,7 +504,10 @@ impl Process64 {
                         .scheduler
                         .threads
                         .iter()
-                        .any(|t| t.workloop_kq == Some(kq_id) && !matches!(t.wait, ThreadWait::Terminated));
+                        .any(|t| {
+                            t.workloop_kq == Some(kq_id)
+                                && !matches!(t.wait, ThreadWait::Terminated | ThreadWait::WorkqIdle)
+                        });
                 if kq_busy {
                     continue;
                 }
@@ -523,6 +531,9 @@ impl Process64 {
                             raw[16..24].copy_from_slice(&ev.udata.to_le_bytes());
                             raw[24..28].copy_from_slice(&ev.fflags.to_le_bytes());
                             raw[28..32].copy_from_slice(&ev.xflags.to_le_bytes());
+                            for j in 0..4 {
+                                raw[40 + j * 8..48 + j * 8].copy_from_slice(&ev.ext[j].to_le_bytes());
+                            }
                             let popped = if (ev.fflags & 0x0002) != 0 {
                                 // Kernel-buffered EVFILT_MACHPORT (MACH_RCV_MSG): deliver message in ext[0..1]
                                 self.mach
@@ -603,7 +614,10 @@ impl Process64 {
                 .scheduler
                 .threads
                 .iter()
-                .any(|t| t.workloop_kq == Some(kq_id) && !matches!(t.wait, ThreadWait::Terminated))
+                .any(|t| {
+                    t.workloop_kq == Some(kq_id)
+                        && !matches!(t.wait, ThreadWait::Terminated | ThreadWait::WorkqIdle)
+                })
         {
             return;
         }
@@ -611,87 +625,107 @@ impl Process64 {
             .scheduler
             .threads
             .iter()
-            .filter(|t| t.is_workq && !matches!(t.wait, ThreadWait::Terminated))
+            .filter(|t| t.is_workq && !matches!(t.wait, ThreadWait::Terminated | ThreadWait::WorkqIdle))
             .count();
         if active_wq >= 32 {
             return;
         }
+
         let stack_size: u64 = 512 * 1024;
         let pthsize = self.scheduler.bsdthread.pthsize.max(16384);
-        let total = PAGE_SIZE as u64 + stack_size + pthsize;
-        if let Ok(base) = self.alloc_vm_aligned(0, total, 0, PROT_R | PROT_W, false) {
-            let st_top = (base + PAGE_SIZE as u64 + stack_size) & !15;
-            let kev_addr = (st_top - 96) & !15;
-            let tport = self.mach.alloc_port();
-            let _ = self.cpu.mem.write64(st_top, 0x5448_5244);
-            let _ = self.cpu.mem.write64(st_top + 0xf0, st_top);
-            let _ = self.cpu.mem.write64(st_top + 0xf8, tport as u64);
-            let _ = self.cpu.mem.write64(kev_addr - 8, kq_id);
-            let sp = (kev_addr - 64) & !15;
-            if let Some((msg, rcv_opt)) = popped_msg {
-                let mut cursor = self.mmap_cursor;
-                let mut alloc_fn = |mem: &mut Memory, size: u64| -> Option<u64> {
-                    let aligned = ((size.max(1) as usize) + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
-                    let mut va = (cursor + (PAGE_SIZE as u64 - 1)) & !((PAGE_SIZE as u64) - 1);
-                    while va < MMAP_LIMIT && mem.is_mapped(va) {
-                        va += PAGE_SIZE as u64;
+        let inline_msg_scratch: u64 = if kq_id == u64::MAX && popped_msg.is_some() {
+            65536
+        } else {
+            0
+        };
+        let total = PAGE_SIZE as u64 + stack_size + pthsize + inline_msg_scratch;
+        let Ok(base) = self.alloc_vm_aligned(0, total, 0, PROT_R | PROT_W, false) else {
+            return;
+        };
+        let st_top = (base + PAGE_SIZE as u64 + stack_size) & !15;
+        let kev_addr = (st_top - 96) & !15;
+        let tport = self.mach.alloc_port();
+        let _ = self.cpu.mem.write64(st_top, 0x5448_5244);
+        let _ = self.cpu.mem.write64(st_top + 0xf0, st_top);
+        let _ = self.cpu.mem.write64(st_top + 0xf8, tport as u64);
+        let _ = self.cpu.mem.write64(kev_addr - 8, kq_id);
+        let sp = (kev_addr - 64) & !15;
+        if let Some((msg, rcv_opt)) = popped_msg {
+            let mut cursor = self.mmap_cursor;
+            let mut alloc_fn = |mem: &mut Memory, size: u64| -> Option<u64> {
+                mem.alloc_anon_range(&mut cursor, MMAP_START, MMAP_LIMIT, size, 0, PROT_R | PROT_W)
+            };
+            let user_buf = u64::from_le_bytes(raw_ev[40..48].try_into().unwrap());
+            let user_sz = u64::from_le_bytes(raw_ev[48..56].try_into().unwrap()) as usize;
+            let msg_len = msg.bytes.len() as u64;
+            let (msg_buf, msg_buf_size) = if user_buf != 0 && user_sz >= msg.bytes.len() + 80 {
+                (user_buf, user_sz)
+            } else if inline_msg_scratch > 0 {
+                let scratch_va = base + PAGE_SIZE as u64 + stack_size + pthsize;
+                (scratch_va, inline_msg_scratch as usize)
+            } else {
+                let sz = (msg.bytes.len() + 128).max(65536);
+                if sz == 65536 {
+                    if let Some(&(cached_va, cached_sz)) = self.scheduler.workloop_msg_bufs.get(&kq_id) {
+                        if !self.cpu.mem.is_mapped(cached_va) {
+                            let _ = self.cpu.mem.map_anon(cached_va, cached_sz as u64, PROT_R | PROT_W);
+                        }
+                        (cached_va, cached_sz)
+                    } else if let Some(va) = alloc_fn(&mut self.cpu.mem, sz as u64) {
+                        self.scheduler.workloop_msg_bufs.insert(kq_id, (va, sz));
+                        (va, sz)
+                    } else {
+                        ((kev_addr - 16 - 4096) & !15, 4096)
                     }
-                    if va + (aligned as u64) >= MMAP_LIMIT {
-                        return None;
-                    }
-                    cursor = va + aligned as u64 + PAGE_SIZE as u64;
-                    mem.map_anon(va, aligned as u64, PROT_R | PROT_W).ok()?;
-                    Some(va)
-                };
-                let user_buf = u64::from_le_bytes(raw_ev[40..48].try_into().unwrap());
-                let user_sz = u64::from_le_bytes(raw_ev[48..56].try_into().unwrap()) as usize;
-                let msg_len = msg.bytes.len() as u64;
-                let (msg_buf, msg_buf_size) = if user_buf != 0 && user_sz >= msg.bytes.len() + 64 {
-                    (user_buf, user_sz)
                 } else {
-                    let sz = (msg.bytes.len() + 128).max(4096).min(65536);
                     let va = alloc_fn(&mut self.cpu.mem, sz as u64)
                         .unwrap_or((kev_addr - 16 - (sz as u64)) & !15);
                     (va, sz)
-                };
-                let dest_port = msg.dest_port;
-                let kr = self.mach.deliver_to_guest(
-                    msg,
-                    msg_buf,
-                    msg_buf_size,
-                    rcv_opt,
-                    &mut self.cpu.mem,
-                    &mut alloc_fn,
-                );
-                self.mmap_cursor = cursor;
-                if std::env::var_os("IP8_TRACE_XPC").is_some() {
-                    eprintln!(
-                        "[kevent] deliver EVFILT_MACHPORT kq=0x{kq_id:x} port={dest_port} kr={kr} buf=0x{msg_buf:x} len={msg_len}"
-                    );
                 }
-                raw_ev[24..28].copy_from_slice(&kr.to_le_bytes());              // fflags = mach_msg_return_t (0 = MACH_MSG_SUCCESS)
-                raw_ev[32..40].copy_from_slice(&(dest_port as i64).to_le_bytes()); // data = port name
-                raw_ev[40..48].copy_from_slice(&msg_buf.to_le_bytes());         // ext[0] = msg_addr
-                raw_ev[48..56].copy_from_slice(&msg_len.to_le_bytes());         // ext[1] = msgh_size
+            };
+            let dest_port = msg.dest_port;
+            let kr = self.mach.deliver_to_guest(
+                msg,
+                msg_buf,
+                msg_buf_size,
+                rcv_opt,
+                &mut self.cpu.mem,
+                &mut alloc_fn,
+            );
+            self.mmap_cursor = cursor;
+            if std::env::var_os("IP8_TRACE_XPC").is_some() {
+                eprintln!(
+                    "[kevent] deliver EVFILT_MACHPORT kq=0x{kq_id:x} port={dest_port} kr={kr} buf=0x{msg_buf:x} len={msg_len}"
+                );
             }
-            let _ = self.cpu.mem.write_bytes(kev_addr, &raw_ev);
-            let mut st = State::new();
-            st.pc = self.scheduler.bsdthread.wqthread;
-            st.sp = sp;
-            st.x[0] = st_top;
-            st.x[1] = tport as u64;
-            st.x[2] = base + PAGE_SIZE as u64;
-            st.x[3] = kev_addr;
-            // WQ_FLAG_THREAD_WORKLOOP (0x400000) | WQ_FLAG_THREAD_KEVENT (0x80000) | WQ_FLAG_THREAD_NEWSPI (0x40000) | QOS_CLASS_DEFAULT (0x15)
-            st.x[4] = 0x004c_0015;
-            st.x[5] = 1;
-            st.tpidrro_el0 = st_top + 0xf0;
-            st.tpidr_el0 = st_top + 0xf0;
-            self.scheduler.spawn_thread(st, tport, base, stack_size, true);
-            if let Some(last) = self.scheduler.threads.last_mut() {
-                last.workloop_kq = Some(kq_id);
-            }
+            raw_ev[24..28].copy_from_slice(&kr.to_le_bytes());              // fflags = mach_msg_return_t (0 = MACH_MSG_SUCCESS)
+            raw_ev[32..40].copy_from_slice(&(dest_port as i64).to_le_bytes()); // data = port name
+            raw_ev[40..48].copy_from_slice(&msg_buf.to_le_bytes());         // ext[0] = msg_addr
+            raw_ev[48..56].copy_from_slice(&msg_len.to_le_bytes());         // ext[1] = msgh_size
         }
+        let _ = self.cpu.mem.write_bytes(kev_addr, &raw_ev);
+        let mut st = State::new();
+        st.pc = self.scheduler.bsdthread.wqthread;
+        st.sp = sp;
+        st.x[0] = st_top;
+        st.x[1] = tport as u64;
+        st.x[2] = base + PAGE_SIZE as u64;
+        st.x[3] = kev_addr;
+        // kevent_qos (kq_id == u64::MAX) uses WQ_FLAG_THREAD_KEVENT without WQ_FLAG_THREAD_WORKLOOP;
+        // kevent_id (real dispatch_workloop_t) sets WQ_FLAG_THREAD_WORKLOOP (0x400000).
+        st.x[4] = if kq_id == u64::MAX { 0x000c_0015 } else { 0x004c_0015 };
+        st.x[5] = 1;
+        st.tpidrro_el0 = st_top + 0xf0;
+        st.tpidr_el0 = st_top + 0xf0;
+        self.scheduler.spawn_thread_with_alloc(
+            st,
+            tport,
+            base,
+            stack_size,
+            Some((base, total)),
+            true,
+            Some(kq_id),
+        );
     }
 
     fn collect_ready_kevents(&mut self, kq_fd: u64, max_events: usize, now: Instant) -> Vec<KeventEntry> {
@@ -818,31 +852,36 @@ impl Process64 {
     fn alloc_vm_aligned(&mut self, hint: u64, size: u64, mask: u64, prot: u8, fixed: bool) -> Result<u64, i32> {
         let aligned = ((size.max(1) as usize) + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
         let align_mask = mask | ((PAGE_SIZE as u64) - 1);
-        let addr = if fixed && hint != 0 {
-            hint & !((PAGE_SIZE as u64) - 1)
-        } else if hint != 0
+        if fixed && hint != 0 {
+            let addr = hint & !((PAGE_SIZE as u64) - 1);
+            self.cpu
+                .mem
+                .map_anon(addr, aligned as u64, prot)
+                .map_err(|_| libc::ENOMEM)?;
+            return Ok(addr);
+        }
+        if hint != 0
             && (hint & align_mask) == 0
-            && hint < MMAP_LIMIT
-            && !self.cpu.mem.is_mapped(hint)
+            && hint.saturating_add(aligned as u64) <= MMAP_LIMIT
+            && self.cpu.mem.is_range_free(hint, aligned as u64)
         {
-            hint
-        } else {
-            let align_step = align_mask.saturating_add(1).max(PAGE_SIZE as u64);
-            let mut base = (self.mmap_cursor.saturating_add(align_mask)) & !align_mask;
-            while base < MMAP_LIMIT && self.cpu.mem.is_mapped(base) {
-                base = base.saturating_add(align_step);
-            }
-            if base.saturating_add(aligned as u64) >= MMAP_LIMIT {
-                return Err(libc::ENOMEM);
-            }
-            self.mmap_cursor = base.saturating_add(aligned as u64 + PAGE_SIZE as u64);
-            base
-        };
+            self.cpu
+                .mem
+                .map_anon(hint, aligned as u64, prot)
+                .map_err(|_| libc::ENOMEM)?;
+            return Ok(hint);
+        }
         self.cpu
             .mem
-            .map_anon(addr, aligned as u64, prot)
-            .map_err(|_| libc::ENOMEM)?;
-        Ok(addr)
+            .alloc_anon_range(
+                &mut self.mmap_cursor,
+                MMAP_START,
+                MMAP_LIMIT,
+                aligned as u64,
+                align_mask,
+                prot,
+            )
+            .ok_or(libc::ENOMEM)
     }
 
     fn write_stat64(buf: &mut [u8; 144], m: &fs::Metadata) {
@@ -1584,13 +1623,10 @@ impl Process64 {
                 let mutex = self.cpu.st.x[0];
                 let mgen = self.cpu.st.x[1] as u32;
                 let cur = self.scheduler.current;
-                let other_runnable = self
-                    .scheduler
-                    .threads
-                    .iter()
-                    .enumerate()
-                    .any(|(i, t)| i != cur && matches!(t.wait, ThreadWait::Runnable));
-                if other_runnable {
+                let other_live = self.scheduler.threads.iter().enumerate().any(|(i, t)| {
+                    i != cur && !matches!(t.wait, ThreadWait::Terminated | ThreadWait::WorkqIdle)
+                });
+                if other_live {
                     self.scheduler.threads[cur].wait = ThreadWait::PsynchMutex { addr: mutex };
                     self.record_syscall(pc, num, "psynch_mutexwait(block)", mutex as i64);
                     return;
@@ -1678,14 +1714,43 @@ impl Process64 {
             }
             334 | 423 => {
                 // __semwait_signal(cond_sem, mutex_sem, timeout, relative, tv_sec, tv_nsec)
+                let cond_sem = self.cpu.st.x[0] as u32;
+                let mutex_sem = self.cpu.st.x[1] as u32;
                 let has_timeout = self.cpu.st.x[2] != 0;
                 let sec = self.cpu.st.x[4] as i64;
-                let nsec = self.cpu.st.x[5] as i64;
-                if has_timeout && (sec > 0 || nsec > 0) {
-                    let us = (sec.max(0) as u64).saturating_mul(1_000_000) + (nsec.max(0) as u64) / 1000;
+                let nsec = (self.cpu.st.x[5] as i32) as i64;
+                if mutex_sem != 0 {
+                    self.scheduler.signal_semaphore(mutex_sem, false);
+                }
+                if cond_sem != 0 {
+                    let cnt = self.scheduler.semaphores.entry(cond_sem).or_insert(0);
+                    if *cnt > 0 {
+                        *cnt -= 1;
+                        self.set_bsd_ok(0);
+                        self.record_syscall(pc, num, "semwait_signal", 0);
+                    } else {
+                        let deadline = if has_timeout {
+                            let us = (sec.max(0) as u64).saturating_mul(1_000_000)
+                                + (nsec.max(0) as u64) / 1000;
+                            Some(Instant::now() + Duration::from_micros(us.min(5_000_000)))
+                        } else {
+                            None
+                        };
+                        let cur = self.scheduler.current;
+                        self.scheduler.threads[cur].wait = ThreadWait::Semaphore {
+                            port: cond_sem,
+                            deadline,
+                            bsd_errno: true,
+                        };
+                        self.record_syscall(pc, num, "semwait_signal(block)", cond_sem as i64);
+                    }
+                } else if has_timeout && (sec > 0 || nsec > 0) {
+                    let us = (sec.max(0) as u64).saturating_mul(1_000_000)
+                        + (nsec.max(0) as u64) / 1000;
                     let cur = self.scheduler.current;
-                    self.scheduler.threads[cur].wait =
-                        ThreadWait::SleepUntil(Instant::now() + Duration::from_micros(us.min(200_000)));
+                    self.scheduler.threads[cur].wait = ThreadWait::SleepUntil(
+                        Instant::now() + Duration::from_micros(us.min(200_000)),
+                    );
                     self.record_syscall(pc, num, "semwait_signal(sleep)", us as i64);
                 } else {
                     self.set_bsd_ok(0);
@@ -1869,14 +1934,14 @@ impl Process64 {
                     stack_arg.clamp(64 * 1024, 4 * 1024 * 1024)
                 };
                 let pthsize = self.scheduler.bsdthread.pthsize.max(16384);
-                let (pthread_addr, stack_base, sp) = if custom_stack && pthread_arg != 0 {
-                    (pthread_arg, stack_arg.saturating_sub(stack_size), stack_arg & !15)
+                let (pthread_addr, stack_base, sp, owned_alloc) = if custom_stack && pthread_arg != 0 {
+                    (pthread_arg, stack_arg.saturating_sub(stack_size), stack_arg & !15, None)
                 } else {
                     let total = PAGE_SIZE as u64 + stack_size + pthsize;
                     match self.alloc_vm_aligned(0, total, 0, PROT_R | PROT_W, false) {
                         Ok(base) => {
                             let st_top = (base + PAGE_SIZE as u64 + stack_size) & !15;
-                            (st_top, base, st_top)
+                            (st_top, base, st_top, Some((base, total)))
                         }
                         Err(e) => {
                             self.set_bsd_err(e);
@@ -1886,7 +1951,8 @@ impl Process64 {
                     }
                 };
                 let tport = self.mach.alloc_port();
-                // Populate TSD slot 0 (pthread_self) and slot 1 (mach_thread_self) as XNU bsdthread_create does.
+                // Populate _PTHREAD_STRUCT_SIG, TSD slot 0 (pthread_self), and slot 1 (mach_thread_self).
+                let _ = self.cpu.mem.write64(pthread_addr, 0x5448_5244);
                 let _ = self.cpu.mem.write64(pthread_addr + 0xf0, pthread_addr);
                 let _ = self.cpu.mem.write64(pthread_addr + 0xf8, tport as u64);
                 let mut st = State::new();
@@ -1900,18 +1966,48 @@ impl Process64 {
                 st.x[5] = flags as u64;
                 st.tpidrro_el0 = pthread_addr + 0xf0;
                 st.tpidr_el0 = pthread_addr + 0xf0;
-                let tid = self.scheduler.spawn_thread(st, tport, stack_base, stack_size, false);
+                let tid = self.scheduler.spawn_thread_with_alloc(
+                    st,
+                    tport,
+                    stack_base,
+                    stack_size,
+                    owned_alloc,
+                    false,
+                    None,
+                );
                 self.set_bsd_ok(pthread_addr);
                 self.record_syscall(pc, num, "bsdthread_create", tid as i64);
             }
             361 => {
                 // bsdthread_terminate(stackaddr, freesize, port, sem)
+                // For workq threads, libsystem_pthread already ran _pthread_tsd_cleanup and unlinked
+                // __pthread_head, so we can safely unmap the entire owned_alloc (including guard page
+                // and any inline scratch). For joinable pthreads (freesize == 0), preserve pthread_t
+                // until pthread_join reads exit_value and calls munmap.
                 let cur = self.scheduler.current;
-                self.scheduler.threads[cur].wait = ThreadWait::Terminated;
+                let stackaddr = self.cpu.st.x[0];
+                let freesize = self.cpu.st.x[1];
                 let sem = self.cpu.st.x[3] as u32;
+                let is_workq = self.scheduler.threads[cur].is_workq;
+                self.scheduler.threads[cur].wait = ThreadWait::Terminated;
+                self.scheduler.threads[cur].workloop_kq = None;
+                let tport = self.scheduler.threads[cur].mach_port;
+                if is_workq {
+                    if let Some((alloc_base, alloc_size)) = self.scheduler.threads[cur].owned_alloc.take() {
+                        self.cpu.mem.unmap(alloc_base, alloc_size);
+                    }
+                    if stackaddr >= MMAP_START && freesize > 0 {
+                        self.cpu.mem.unmap(stackaddr, freesize);
+                    }
+                } else {
+                    self.scheduler.threads[cur].owned_alloc = None;
+                    if stackaddr >= MMAP_START && freesize > 0 {
+                        self.cpu.mem.unmap(stackaddr, freesize);
+                    }
+                }
+                self.mach.release_port(tport);
                 if sem != 0 {
-                    *self.scheduler.semaphores.entry(sem).or_insert(0) += 1;
-                    self.scheduler.wake_semaphore(sem, false);
+                    self.scheduler.signal_semaphore(sem, false);
                 }
                 self.record_syscall(pc, num, "bsdthread_terminate", cur as i64);
             }
@@ -2103,7 +2199,38 @@ impl Process64 {
                     && self.scheduler.bsdthread.wqthread != 0
                 {
                     let count = (if options == WQOPS_QUEUE_REQTHREADS2 { affinity } else { item.max(affinity) } as usize).min(32);
-                    let active_wq = self.scheduler.threads.iter().filter(|t| t.is_workq && !matches!(t.wait, ThreadWait::Terminated)).count();
+                    // _pthread_wqthread hashes (flags & 0xffff) via ((w - 5) ror 2) <= 7
+                    // into qos_class_t values {0x05, 0x09, 0x11, 0x15, 0x19, 0x21}.
+                    let qos_class: u32 = match prio & 0xffff {
+                        0x05 | 0x09 | 0x11 | 0x15 | 0x19 | 0x21 => prio & 0xffff,
+                        _ => {
+                            let bits = (prio >> 8) & 0x3f;
+                            if bits & 0x20 != 0 {
+                                0x21 // QOS_CLASS_USER_INTERACTIVE
+                            } else if bits & 0x10 != 0 {
+                                0x19 // QOS_CLASS_USER_INITIATED
+                            } else if bits & 0x08 != 0 {
+                                0x15 // QOS_CLASS_DEFAULT
+                            } else if bits & 0x04 != 0 {
+                                0x11 // QOS_CLASS_UTILITY
+                            } else if bits & 0x02 != 0 {
+                                0x09 // QOS_CLASS_BACKGROUND
+                            } else if bits & 0x01 != 0 {
+                                0x05 // QOS_CLASS_MAINTENANCE
+                            } else {
+                                0x15 // QOS_CLASS_DEFAULT
+                            }
+                        }
+                    };
+                    let overcommit = if (prio & 0x8000_0000) != 0 { 0x0001_0000 } else { 0 };
+                    let active_wq = self
+                        .scheduler
+                        .threads
+                        .iter()
+                        .filter(|t| {
+                            t.is_workq && !matches!(t.wait, ThreadWait::Terminated | ThreadWait::WorkqIdle)
+                        })
+                        .count();
                     if active_wq < 64 {
                         for _ in 0..count {
                             let stack_size: u64 = 512 * 1024;
@@ -2122,35 +2249,19 @@ impl Process64 {
                                 st.x[1] = tport as u64;
                                 st.x[2] = base + PAGE_SIZE as u64; // bottom of stack
                                 st.x[3] = 0; // keventlist
-                                // _pthread_wqthread hashes (flags & 0xffff) via ((w - 5) ror 2) <= 7
-                                // into qos_class_t values {0x05, 0x09, 0x11, 0x15, 0x19, 0x21}.
-                                let qos_class: u32 = match prio & 0xffff {
-                                    0x05 | 0x09 | 0x11 | 0x15 | 0x19 | 0x21 => prio & 0xffff,
-                                    _ => {
-                                        let bits = (prio >> 8) & 0x3f;
-                                        if bits & 0x20 != 0 {
-                                            0x21 // QOS_CLASS_USER_INTERACTIVE
-                                        } else if bits & 0x10 != 0 {
-                                            0x19 // QOS_CLASS_USER_INITIATED
-                                        } else if bits & 0x08 != 0 {
-                                            0x15 // QOS_CLASS_DEFAULT
-                                        } else if bits & 0x04 != 0 {
-                                            0x11 // QOS_CLASS_UTILITY
-                                        } else if bits & 0x02 != 0 {
-                                            0x09 // QOS_CLASS_BACKGROUND
-                                        } else if bits & 0x01 != 0 {
-                                            0x05 // QOS_CLASS_MAINTENANCE
-                                        } else {
-                                            0x15 // QOS_CLASS_DEFAULT
-                                        }
-                                    }
-                                };
-                                let overcommit = if (prio & 0x8000_0000) != 0 { 0x0001_0000 } else { 0 };
                                 st.x[4] = 0x0004_0000 | overcommit | (qos_class as u64); // WQ_FLAG_THREAD_NEWSPI | qos_class
                                 st.x[5] = 0;
                                 st.tpidrro_el0 = st_top + 0xf0;
                                 st.tpidr_el0 = st_top + 0xf0;
-                                self.scheduler.spawn_thread(st, tport, base, stack_size, true);
+                                self.scheduler.spawn_thread_with_alloc(
+                                    st,
+                                    tport,
+                                    base,
+                                    stack_size,
+                                    Some((base, total)),
+                                    true,
+                                    None,
+                                );
                             }
                         }
                     }
@@ -2159,7 +2270,26 @@ impl Process64 {
                 } else if matches!(options, WQOPS_THREAD_RETURN | 0x40 | 0x100) {
                     let cur = self.scheduler.current;
                     if self.scheduler.threads[cur].is_workq {
-                        self.scheduler.threads[cur].wait = ThreadWait::Terminated;
+                        if self.shared_cache.is_some() {
+                            // Returning 0 to real libsystem_pthread runs _pthread_exit ->
+                            // _pthread_tsd_cleanup (clearing wlh state), unlinks __pthread_head,
+                            // and invokes bsdthread_terminate(361) to unmap. Clear DISPATCH_WLH_ANON
+                            // (-1) if present so _dispatch_wlh_cleanup never treats -1 as a pointer.
+                            let tsd_base = self.cpu.st.tpidrro_el0 & !7;
+                            if tsd_base != 0 && self.cpu.mem.read64(tsd_base + 0xd8) == Ok(u64::MAX) {
+                                let _ = self.cpu.mem.write64(tsd_base + 0xd8, 0);
+                            }
+                            self.set_bsd_ok(0);
+                        } else {
+                            // Standalone guest without libsystem_pthread: terminate and reclaim directly.
+                            self.scheduler.threads[cur].wait = ThreadWait::Terminated;
+                            self.scheduler.threads[cur].workloop_kq = None;
+                            let tport = self.scheduler.threads[cur].mach_port;
+                            if let Some((alloc_base, alloc_size)) = self.scheduler.threads[cur].owned_alloc.take() {
+                                self.cpu.mem.unmap(alloc_base, alloc_size);
+                            }
+                            self.mach.release_port(tport);
+                        }
                     } else {
                         self.set_bsd_ok(0);
                     }
@@ -2473,17 +2603,7 @@ impl Process64 {
 
                 let mut cursor = self.mmap_cursor;
                 let mut alloc_fn = |mem: &mut Memory, size: u64| -> Option<u64> {
-                    let aligned = ((size.max(1) as usize) + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
-                    let mut base = (cursor + (PAGE_SIZE as u64 - 1)) & !((PAGE_SIZE as u64) - 1);
-                    while base < MMAP_LIMIT && mem.is_mapped(base) {
-                        base += PAGE_SIZE as u64;
-                    }
-                    if base + (aligned as u64) >= MMAP_LIMIT {
-                        return None;
-                    }
-                    cursor = base + aligned as u64 + PAGE_SIZE as u64;
-                    mem.map_anon(base, aligned as u64, PROT_R | PROT_W).ok()?;
-                    Some(base)
+                    mem.alloc_anon_range(&mut cursor, MMAP_START, MMAP_LIMIT, size, 0, PROT_R | PROT_W)
                 };
 
                 let (trace_id, trace_remote, outcome) = self.mach.handle_mach_msg(
@@ -2500,6 +2620,9 @@ impl Process64 {
                 self.mmap_cursor = cursor;
                 for (sport, init_val) in self.mach.created_semaphores.drain(..) {
                     self.scheduler.semaphores.insert(sport, init_val as i32);
+                }
+                for sport in self.mach.destroyed_semaphores.drain(..) {
+                    self.scheduler.semaphores.remove(&sport);
                 }
                 if trace_id != 0 {
                     self.record_syscall(pc, trace_id as i64, "mach_msg", trace_remote as i64);
@@ -2520,33 +2643,50 @@ impl Process64 {
                     }
                 }
             }
-            -33 | -34 => {
-                // semaphore_signal_trap / semaphore_signal_all_trap
+            -33 | -34 | -35 => {
+                // semaphore_signal_trap / semaphore_signal_all_trap / semaphore_signal_thread_trap
                 let port = self.cpu.st.x[0] as u32;
-                *self.scheduler.semaphores.entry(port).or_insert(0) += 1;
-                self.scheduler.wake_semaphore(port, num == -34);
+                self.scheduler.signal_semaphore(port, num == -34);
                 self.cpu.st.x[0] = 0;
                 self.record_syscall(pc, num, "semaphore_signal", port as i64);
             }
-            -36 | -38 => {
-                // semaphore_wait_trap / semaphore_timedwait_trap
+            -36 | -37 | -38 | -39 => {
+                // semaphore_wait_trap (-36) / semaphore_wait_signal_trap (-37)
+                // semaphore_timedwait_trap (-38) / semaphore_timedwait_signal_trap (-39)
                 let port = self.cpu.st.x[0] as u32;
+                if num == -37 || num == -39 {
+                    let signal_port = self.cpu.st.x[1] as u32;
+                    if signal_port != 0 {
+                        self.scheduler.signal_semaphore(signal_port, false);
+                    }
+                }
                 let cnt = self.scheduler.semaphores.entry(port).or_insert(0);
                 if *cnt > 0 {
                     *cnt -= 1;
                     self.cpu.st.x[0] = 0;
                     self.record_syscall(pc, num, "semaphore_wait", port as i64);
                 } else {
-                    let deadline = if num == -38 {
-                        let sec = self.cpu.st.x[1];
-                        let nsec = self.cpu.st.x[2];
-                        let ms = sec.saturating_mul(1000) + nsec / 1_000_000;
-                        Some(Instant::now() + Duration::from_millis(ms.min(5000)))
-                    } else {
-                        None
+                    let deadline = match num {
+                        -38 => {
+                            let sec = self.cpu.st.x[1];
+                            let nsec = self.cpu.st.x[2];
+                            let ms = sec.saturating_mul(1000) + nsec / 1_000_000;
+                            Some(Instant::now() + Duration::from_millis(ms.min(5000)))
+                        }
+                        -39 => {
+                            let sec = self.cpu.st.x[2];
+                            let nsec = self.cpu.st.x[3];
+                            let ms = sec.saturating_mul(1000) + nsec / 1_000_000;
+                            Some(Instant::now() + Duration::from_millis(ms.min(5000)))
+                        }
+                        _ => None,
                     };
                     let cur = self.scheduler.current;
-                    self.scheduler.threads[cur].wait = ThreadWait::Semaphore { port, deadline };
+                    self.scheduler.threads[cur].wait = ThreadWait::Semaphore {
+                        port,
+                        deadline,
+                        bsd_errno: false,
+                    };
                     self.record_syscall(pc, num, "semaphore_wait(block)", port as i64);
                 }
             }
@@ -2770,6 +2910,24 @@ impl Process64 {
                     }
                 }
                 self.cpu.st.x[0] = 0;
+                false
+            }
+            14 => {
+                // request_app_launch(cstr_ptr): ask host shell to switch to a stock app
+                if let Ok(raw) = self.cpu.mem.read_cstr(self.cpu.st.x[0], 128) {
+                    let app = String::from_utf8_lossy(&raw).trim().to_string();
+                    if !app.is_empty() {
+                        self.pending_launch_app = Some(app);
+                        self.cpu.st.x[0] = 0;
+                        return true;
+                    }
+                }
+                self.cpu.st.x[0] = u64::MAX;
+                false
+            }
+            15 => {
+                // get_boot_mode() -> 0 = Lock Screen, 1 = Unlocked Home Screen
+                self.cpu.st.x[0] = u64::from(self.start_unlocked);
                 false
             }
             _ => {

@@ -32,6 +32,7 @@ pub enum ThreadWait {
     Semaphore {
         port: u32,
         deadline: Option<Instant>,
+        bsd_errno: bool,
     },
     Kevent {
         kq_fd: u64,
@@ -60,6 +61,7 @@ pub struct Thread64 {
     pub wait: ThreadWait,
     pub stack_base: u64,
     pub stack_size: u64,
+    pub owned_alloc: Option<(u64, u64)>,
     pub is_workq: bool,
     pub workloop_kq: Option<u64>,
 }
@@ -104,6 +106,7 @@ pub struct Scheduler64 {
     pub semaphores: HashMap<u32, i32>,
     pub mutex_owners: HashMap<u64, u64>,
     pub workq_pending: VecDeque<u32>,
+    pub workloop_msg_bufs: HashMap<u64, (u64, usize)>,
 }
 
 impl Scheduler64 {
@@ -115,6 +118,7 @@ impl Scheduler64 {
             wait: ThreadWait::Runnable,
             stack_base: 0x0000_0001_6fa0_0000,
             stack_size: 4 * 1024 * 1024,
+            owned_alloc: None,
             is_workq: false,
             workloop_kq: None,
         };
@@ -128,6 +132,7 @@ impl Scheduler64 {
             semaphores: HashMap::new(),
             mutex_owners: HashMap::new(),
             workq_pending: VecDeque::new(),
+            workloop_msg_bufs: HashMap::new(),
         }
     }
 
@@ -147,18 +152,43 @@ impl Scheduler64 {
         stack_size: u64,
         is_workq: bool,
     ) -> u64 {
+        self.spawn_thread_with_alloc(state, mach_port, stack_base, stack_size, None, is_workq, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_thread_with_alloc(
+        &mut self,
+        state: State,
+        mach_port: u32,
+        stack_base: u64,
+        stack_size: u64,
+        owned_alloc: Option<(u64, u64)>,
+        is_workq: bool,
+        workloop_kq: Option<u64>,
+    ) -> u64 {
         let tid = self.next_tid;
         self.next_tid += 1;
-        self.threads.push(Thread64 {
+        let thread = Thread64 {
             tid,
             mach_port,
             state,
             wait: ThreadWait::Runnable,
             stack_base,
             stack_size,
+            owned_alloc,
             is_workq,
-            workloop_kq: None,
-        });
+            workloop_kq,
+        };
+        if let Some(slot) = self
+            .threads
+            .iter()
+            .enumerate()
+            .position(|(i, t)| i != self.current && matches!(t.wait, ThreadWait::Terminated))
+        {
+            self.threads[slot] = thread;
+        } else {
+            self.threads.push(thread);
+        }
         tid
     }
 
@@ -219,12 +249,21 @@ impl Scheduler64 {
                 if p == port {
                     t.wait = ThreadWait::Runnable;
                     t.state.x[0] = 0;
+                    t.state.set_carry(false);
                     woken += 1;
                     if !wake_all {
                         break;
                     }
                 }
             }
+        }
+        woken
+    }
+
+    pub fn signal_semaphore(&mut self, port: u32, wake_all: bool) -> usize {
+        let woken = self.wake_semaphore(port, wake_all);
+        if woken == 0 && !wake_all {
+            *self.semaphores.entry(port).or_insert(0) += 1;
         }
         woken
     }

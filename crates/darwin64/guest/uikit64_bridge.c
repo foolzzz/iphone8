@@ -78,6 +78,7 @@ static uint64_t g_fake_mode_impl[64];
 static int g_bootstrapped = 0;
 static int g_in_tick = 0;
 static int g_tick_count = 0;
+static uint64_t g_idle_ticks = 0;
 static id g_touch_view = 0;
 static id g_touch_window = 0;
 static CGPoint g_touch_down_pt = {0.0, 0.0};
@@ -877,8 +878,14 @@ static void ip8_tick(void) {
     if (app) {
         ensure_app_bootstrapped(app);
         int got_input = process_pending_inputs(app);
-        if (got_input || g_tick_count <= 3 || (g_tick_count % 2) == 0) {
+        if (got_input || g_tick_count <= 8) {
+            g_idle_ticks = 0;
             render_retina_frame(app);
+        } else {
+            g_idle_ticks++;
+            if ((g_idle_ticks <= 8 && (g_idle_ticks % 2) == 0) || (g_idle_ticks % 12) == 0) {
+                render_retina_frame(app);
+            }
         }
     }
     ((void(*)(void *))(uintptr_t)SYMS->objc_autoreleasePoolPop)(pool);

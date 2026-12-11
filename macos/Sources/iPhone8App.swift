@@ -23,6 +23,11 @@ final class iPhone8Session: ObservableObject, @unchecked Sendable {
 
     static let guestApps: [iPhone8GuestApp] = [
         iPhone8GuestApp(
+            id: "home",
+            title: "主屏幕 (iOS 11 桌面)",
+            guestPath: nil
+        ),
+        iPhone8GuestApp(
             id: "ftminternal",
             title: "工程诊断菜单 (FTMInternal-4)",
             guestPath: "/Applications/FTMInternal-4.app/FTMInternal-4"
@@ -33,30 +38,27 @@ final class iPhone8Session: ObservableObject, @unchecked Sendable {
             guestPath: "/Applications/FieldTest.app/FieldTest"
         ),
         iPhone8GuestApp(
-            id: "iadoptout",
-            title: "广告诊断台 (iAdOptOut)",
-            guestPath: "/Applications/iAdOptOut.app/iAdOptOut"
-        ),
-        iPhone8GuestApp(
             id: "printcenter",
             title: "打印中心 (Print Center)",
             guestPath: "/Applications/Print Center.app/Print Center"
         ),
         iPhone8GuestApp(
-            id: "builtin",
-            title: "内置 A11 诊断面板",
-            guestPath: nil
+            id: "iadoptout",
+            title: "广告诊断台 (iAdOptOut)",
+            guestPath: "/Applications/iAdOptOut.app/iAdOptOut"
         ),
     ]
+
+    static var homeApp: iPhone8GuestApp { guestApps[0] }
 
     @Published private(set) var framesPerSecond = 0
     @Published private(set) var executedInstructions: UInt64 = 0
     @Published private(set) var jitActive = ip8_jit_is_active()
     @Published private(set) var jitBlocks: UInt64 = 0
     @Published private(set) var jitRetired: UInt64 = 0
-    @Published private(set) var activeAppID = "ftminternal"
-    @Published private(set) var activeAppTitle = "工程诊断菜单 (FTMInternal-4)"
-    @Published private(set) var activeAppPath = "/Applications/FTMInternal-4.app/FTMInternal-4"
+    @Published private(set) var activeAppID = "home"
+    @Published private(set) var activeAppTitle = "主屏幕 (iOS 11 桌面)"
+    @Published private(set) var activeAppPath = "bundled://iphone8_ui"
     @Published private(set) var firmwareReady = false
     @Published private(set) var sharedCacheReady = false
     @Published private(set) var personaSummary = "iPhone 8 (iPhone10,1 · D20AP · A11)"
@@ -110,12 +112,8 @@ final class iPhone8Session: ObservableObject, @unchecked Sendable {
         let initialQuery = ProcessInfo.processInfo.environment["IP8_APP"] ?? ""
         if !initialQuery.isEmpty {
             launchByQuery(initialQuery)
-        } else if firmwareReady && sharedCacheReady,
-                  let stockDefault = Self.guestApps.first(where: { $0.id == "ftminternal" }),
-                  hostBinaryURL(for: stockDefault) != nil {
-            launchApp(stockDefault)
-        } else if let builtin = Self.guestApps.last {
-            launchApp(builtin)
+        } else {
+            launchApp(Self.homeApp, startUnlocked: false)
         }
 
         NotificationCenter.default.addObserver(
@@ -145,28 +143,34 @@ final class iPhone8Session: ObservableObject, @unchecked Sendable {
     func launchByQuery(_ rawQuery: String) {
         let q = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         let lower = q.lowercased()
+        if lower == "lock" || lower == "lockscreen" {
+            launchApp(Self.homeApp, startUnlocked: false)
+            return
+        }
+        if lower == "home" || lower == "builtin" || lower == "springboard" {
+            launchApp(Self.homeApp, startUnlocked: true)
+            return
+        }
         if let matched = Self.guestApps.first(where: {
             $0.id.lowercased() == lower
                 || $0.title.lowercased() == lower
                 || ($0.guestPath?.lowercased() == lower)
                 || ($0.guestPath?.lowercased().contains(lower) == true)
         }) {
-            launchApp(matched)
+            launchApp(matched, startUnlocked: true)
             return
         }
         if q.hasPrefix("/Applications/") {
             let name = URL(fileURLWithPath: q).lastPathComponent
             let custom = iPhone8GuestApp(id: name.lowercased(), title: "\(name) (原版 15G77)", guestPath: q)
-            launchApp(custom)
+            launchApp(custom, startUnlocked: true)
             return
         }
-        if let builtin = Self.guestApps.last {
-            launchApp(builtin)
-        }
+        launchApp(Self.homeApp, startUnlocked: true)
     }
 
     @MainActor
-    func launchApp(_ app: iPhone8GuestApp) {
+    func launchApp(_ app: iPhone8GuestApp, startUnlocked: Bool = true) {
         guard let binaryURL = hostBinaryURL(for: app) else {
             errorMessage = "未找到可执行文件：\(app.guestPath ?? "iphone8_ui")"
             return
@@ -192,7 +196,7 @@ final class iPhone8Session: ObservableObject, @unchecked Sendable {
             CATransaction.commit()
         }
 
-        guard ip8_session_open(binaryURL.path, fwPath, dataRoot.path, &errBuf, errBuf.count) else {
+        guard ip8_session_open_ex(binaryURL.path, fwPath, dataRoot.path, startUnlocked, &errBuf, errBuf.count) else {
             errorMessage = String(cString: errBuf)
             return
         }
@@ -214,7 +218,9 @@ final class iPhone8Session: ObservableObject, @unchecked Sendable {
             workerThread = thread
             thread.start()
         }
-        showToast("已切换：\(app.title)")
+        if app.id != "home" || startUnlocked {
+            showToast("已切换：\(app.title)")
+        }
     }
 
     func stop() {
@@ -261,8 +267,13 @@ final class iPhone8Session: ObservableObject, @unchecked Sendable {
         ip8_session_touch(phase, Float(x), Float(y))
     }
 
+    @MainActor
     func pressHome() {
-        ip8_session_home()
+        if activeAppPath.hasPrefix("/") || errorMessage != nil {
+            launchApp(Self.homeApp, startUnlocked: true)
+        } else {
+            ip8_session_home()
+        }
     }
 
     @MainActor
@@ -342,6 +353,12 @@ final class iPhone8Session: ObservableObject, @unchecked Sendable {
             let genAfter = sessionGeneration
             frameLock.unlock()
             if genBefore != genAfter {
+                continue
+            }
+            var launchReq = [CChar](repeating: 0, count: 256)
+            if ip8_session_take_launch_request(&launchReq, launchReq.count) {
+                let req = String(cString: launchReq)
+                DispatchQueue.main.async { self.launchByQuery(req) }
                 continue
             }
             if rc < 0 {
@@ -458,6 +475,15 @@ final class iPhone8Session: ObservableObject, @unchecked Sendable {
                         if DispatchQueue.main.sync(execute: { self.image != nil }) { break }
                         Thread.sleep(forTimeInterval: 0.05)
                     }
+                case "wait-frames":
+                    let targetDelta = max(1, Int(parts.last ?? "1") ?? 1)
+                    let baseFrames = DispatchQueue.main.sync(execute: { self.totalFrames })
+                    let deadline = ProcessInfo.processInfo.systemUptime + 20.0
+                    while ProcessInfo.processInfo.systemUptime < deadline {
+                        let cur = DispatchQueue.main.sync(execute: { (self.totalFrames, self.image != nil) })
+                        if cur.1 && cur.0 >= baseFrames + targetDelta { break }
+                        Thread.sleep(forTimeInterval: 0.05)
+                    }
                 case "tap":
                     let coords = (parts.last ?? "").split(separator: ",").compactMap { Double($0) }
                     if coords.count >= 2 {
@@ -466,7 +492,9 @@ final class iPhone8Session: ObservableObject, @unchecked Sendable {
                         self.touch(6, x: CGFloat(coords[0]), y: CGFloat(coords[1]))
                     }
                 case "home":
-                    self.pressHome()
+                    DispatchQueue.main.sync {
+                        self.pressHome()
+                    }
                 case "launch":
                     let target = parts.last ?? ""
                     DispatchQueue.main.sync {
@@ -705,10 +733,26 @@ struct iPhone8ChassisView: View {
                         Color.black
                         iPhone8SurfaceView(scale: scale)
                         if let err = session.errorMessage {
-                            Text(err)
-                                .font(.caption)
-                                .foregroundStyle(.red)
-                                .padding()
+                            VStack(spacing: 12) {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .font(.title2)
+                                    .foregroundStyle(.orange)
+                                Text("应用运行中断")
+                                    .font(.headline)
+                                    .foregroundStyle(.white)
+                                Text(err)
+                                    .font(.caption.monospaced())
+                                    .foregroundStyle(.red)
+                                    .multilineTextAlignment(.center)
+                                    .textSelection(.enabled)
+                                Button("按 Home 返回主屏幕") {
+                                    session.pressHome()
+                                }
+                                .buttonStyle(.borderedProminent)
+                            }
+                            .padding(18)
+                            .background(Color.black.opacity(0.86), in: RoundedRectangle(cornerRadius: 14))
+                            .padding(20)
                         }
                     }
                     .frame(width: 375 * scale, height: 667 * scale)

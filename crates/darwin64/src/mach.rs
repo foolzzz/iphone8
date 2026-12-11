@@ -135,6 +135,7 @@ pub struct MachState64 {
     pub notify_states: HashMap<String, u64>,
     pub iokit: IoKit64,
     pub created_semaphores: Vec<(u32, u32)>,
+    pub destroyed_semaphores: Vec<u32>,
 }
 
 impl MachState64 {
@@ -155,6 +156,7 @@ impl MachState64 {
             notify_states: HashMap::new(),
             iokit: IoKit64::new(),
             created_semaphores: Vec::new(),
+            destroyed_semaphores: Vec::new(),
         };
         s.notify_states.insert("com.apple.backboardd.orientation".into(), 1);
         s.notify_states.insert("com.apple.backboardd.unambiguousOrientation".into(), 1);
@@ -167,6 +169,20 @@ impl MachState64 {
         self.next_port += 4;
         self.ports.entry(p).or_default();
         p
+    }
+
+    pub fn release_port(&mut self, port: u32) {
+        if port < 0x300
+            || self.service_ports.contains_key(&port)
+            || self.timers.contains_key(&port)
+            || self.bus_send_ports.contains_key(&port)
+        {
+            return;
+        }
+        self.ports.remove(&port);
+        for set in self.port_sets.values_mut() {
+            set.remove(&port);
+        }
     }
 
     pub fn set_port_context(&mut self, port: u32, context: u64) {
@@ -757,7 +773,30 @@ impl MachState64 {
             }
             (TASK_PORT, 3419) => {
                 // semaphore_destroy(task, semaphore)
+                let is_complex = (read_u32_le(req, 0).unwrap_or(0) & 0x8000_0000) != 0;
+                let sport = read_u32_le(req, if is_complex { 28 } else { 32 }).unwrap_or(0);
+                if sport != 0 {
+                    self.release_port(sport);
+                    self.destroyed_semaphores.push(sport);
+                }
                 return Some(simple_mig_reply(local, 3519, 0));
+            }
+            (TASK_PORT, 3201) => {
+                // mach_port_type(task, name, &ptype) -> non-complex 40-byte (0x28) reply
+                let port = read_u32_le(req, 32).unwrap_or(0);
+                if port == 0 || port == u32::MAX {
+                    return Some(simple_mig_reply(local, 3301, 15)); // KERN_INVALID_NAME
+                }
+                let ptype: u32 = if self.port_sets.contains_key(&port) {
+                    0x0008_0000 // MACH_PORT_TYPE_PORT_SET
+                } else {
+                    0x0003_0000 // MACH_PORT_TYPE_SEND | MACH_PORT_TYPE_RECEIVE
+                };
+                let mut rep = simple_mig_reply(local, 3301, 0);
+                rep.extend_from_slice(&ptype.to_le_bytes());
+                let sz = rep.len() as u32;
+                rep[4..8].copy_from_slice(&sz.to_le_bytes());
+                return Some(rep);
             }
             (TASK_PORT, 3204) => {
                 // mach_port_allocate(task, right)
@@ -769,6 +808,26 @@ impl MachState64 {
                 };
                 let mut rep = simple_mig_reply(local, 3304, 0);
                 rep.extend_from_slice(&p.to_le_bytes());
+                let sz = rep.len() as u32;
+                rep[4..8].copy_from_slice(&sz.to_le_bytes());
+                return Some(rep);
+            }
+            (TASK_PORT, 3207) => {
+                // mach_port_get_refs(task, name, right, &refs) -> non-complex 40-byte (0x28) reply
+                let port = read_u32_le(req, 32).unwrap_or(0);
+                let right = read_u32_le(req, 36).unwrap_or(0);
+                if port == 0 || port == u32::MAX {
+                    return Some(simple_mig_reply(local, 3307, 15));
+                }
+                let refs: u32 = if right == 4 {
+                    0 // MACH_PORT_RIGHT_DEAD_NAME
+                } else if right == 3 {
+                    u32::from(self.port_sets.contains_key(&port))
+                } else {
+                    1
+                };
+                let mut rep = simple_mig_reply(local, 3307, 0);
+                rep.extend_from_slice(&refs.to_le_bytes());
                 let sz = rep.len() as u32;
                 rep[4..8].copy_from_slice(&sz.to_le_bytes());
                 return Some(rep);
@@ -786,23 +845,40 @@ impl MachState64 {
                 rep[38] = 18;
                 return Some(rep);
             }
-            (TASK_PORT, 3203) | (TASK_PORT, 3228) => {
+            (TASK_PORT, 3217) => {
+                // mach_port_get_attributes(task, name, flavor, info_out, &count)
+                let flavor = read_u32_le(req, 36).unwrap_or(1);
+                let count = read_u32_le(req, 40).unwrap_or(1).clamp(1, 16);
+                let mut rep = simple_mig_reply(local, 3317, 0);
+                rep.extend_from_slice(&count.to_le_bytes());
+                let mut words = vec![0u32; count as usize];
+                if flavor == 1 && !words.is_empty() {
+                    words[0] = 5; // MACH_PORT_QLIMIT_DEFAULT
+                }
+                for w in words {
+                    rep.extend_from_slice(&w.to_le_bytes());
+                }
+                let sz = rep.len() as u32;
+                rep[4..8].copy_from_slice(&sz.to_le_bytes());
+                return Some(rep);
+            }
+            (TASK_PORT, 3228) => {
                 // mach_port_get_context(task, name)
                 let port = read_u32_le(req, 32).unwrap_or(0);
                 let ctx = self.get_port_context(port);
-                let mut rep = simple_mig_reply(local, msgh_id + 100, 0);
+                let mut rep = simple_mig_reply(local, 3328, 0);
                 rep.extend_from_slice(&ctx.to_le_bytes());
                 let sz = rep.len() as u32;
                 rep[4..8].copy_from_slice(&sz.to_le_bytes());
                 return Some(rep);
             }
-            (TASK_PORT, 3205) | (TASK_PORT, 3229) => {
+            (TASK_PORT, 3229) => {
                 // mach_port_set_context(task, name, context)
                 if let Some(port) = read_u32_le(req, 32) {
                     let ctx = read_u64_le(req, 36).unwrap_or(0);
                     self.set_port_context(port, ctx);
                 }
-                return Some(simple_mig_reply(local, msgh_id + 100, 0));
+                return Some(simple_mig_reply(local, 3329, 0));
             }
             (TASK_PORT, 3231) => {
                 // mach_port_construct(task, options, context, &name)
@@ -879,6 +955,13 @@ impl MachState64 {
                     return Some(rep);
                 }
                 return Some(simple_mig_reply(local, 4900, 3));
+            }
+            (TASK_PORT, 4802) | (TASK_PORT, 3802) => {
+                // mach_vm_deallocate / vm_deallocate(target, address, size)
+                if let (Some(addr), Some(size)) = (read_u64_le(req, 32), read_u64_le(req, 40)) {
+                    mem.unmap(addr, size);
+                }
+                return Some(simple_mig_reply(local, msgh_id + 100, 0));
             }
             (TASK_PORT, 4811) => {
                 // mach_vm_map(task, &addr, size, mask, flags, object, offset, copy, cur_prot, max_prot, inherit)
@@ -976,7 +1059,41 @@ impl MachState64 {
                     ]);
                     return Some(build_xpc_mach_reply(local, msgh_id, ver, &rep_dict, &[port]));
                 }
-                805 | 806 | 204 => {
+                206 => {
+                    // bootstrap_check_in2 (0xce): dynamic names not pre-registered in launchd
+                    // return BOOTSTRAP_UNKNOWN_SERVICE (1102) so CFMessagePortCreateLocal
+                    // creates a local CFMachPort and registers it via routine 204 (bootstrap_register2).
+                    let rep_dict = XpcValue::dict([
+                        ("error", XpcValue::Int64(1102)),
+                        ("req_pid", XpcValue::UInt64(req_pid)),
+                        ("rec_execcnt", XpcValue::UInt64(1)),
+                    ]);
+                    return Some(build_xpc_mach_reply(local, msgh_id, ver, &rep_dict, &[]));
+                }
+                204 => {
+                    // bootstrap_register2 (0xcc): bind caller-supplied Mach send right (descriptor #0) to `name`.
+                    // Do not insert local guest receive ports into `service_ports` so intra-process
+                    // messages deliver to `self.ports` instead of being intercepted as HLE services.
+                    let reg_port = if (bits & MSGH_BITS_COMPLEX) != 0 && req.len() >= 32 {
+                        read_u32_le(req, 28).unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    if !name.is_empty() {
+                        if reg_port != 0 {
+                            self.service_by_name.insert(name.to_string(), reg_port);
+                        } else {
+                            let _ = self.register_bus_service(name);
+                        }
+                    }
+                    let rep_dict = XpcValue::dict([
+                        ("error", XpcValue::Int64(0)),
+                        ("req_pid", XpcValue::UInt64(req_pid)),
+                        ("rec_execcnt", XpcValue::UInt64(1)),
+                    ]);
+                    return Some(build_xpc_mach_reply(local, msgh_id, ver, &rep_dict, &[]));
+                }
+                805 | 806 => {
                     // check_in / register
                     let port = self.register_bus_service(name);
                     let rep_dict = XpcValue::dict([
