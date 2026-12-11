@@ -1,26 +1,24 @@
+use crate::mach::{
+    MachBus64, MachMsgOutcome, MachState64, HOST_PORT, MACH_RCV_TIMED_OUT, TASK_PORT, THREAD_PORT,
+};
 use crate::macho::{map_shared_cache, MachO64, SharedCacheInfo};
 use crate::persona::{build_commpage, Iphone8Persona, COMM_PAGE64_BASE};
-use a64cpu::cpu::{Cpu, Stop};
-use a64cpu::mem::{PAGE_SIZE, PROT_R, PROT_W, PROT_X};
+use crate::threads::{KeventEntry, KeventMode, KqueueState, Scheduler64, ThreadWait, THREAD_QUANTUM};
+use a64cpu::cpu::{Cpu, State, Stop};
+use a64cpu::mem::{Memory, PAGE_SIZE, PROT_R, PROT_W, PROT_X};
 use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const STACK_TOP: u64 = 0x0000_0001_6fe0_0000;
 const STACK_SIZE: u64 = 4 * 1024 * 1024;
 const DYLD_SLIDE: u64 = 0x0000_0001_0400_0000;
 const MMAP_START: u64 = 0x0000_0002_0000_0000;
 const MMAP_LIMIT: u64 = 0x0000_000e_0000_0000;
-
-pub const HOST_PORT: u32 = 0x103;
-pub const TASK_PORT: u32 = 0x10b;
-pub const BOOTSTRAP_PORT: u32 = 0x113;
-pub const SYSTEM_CLOCK_PORT: u32 = 0x117;
-pub const IO_MASTER_PORT: u32 = 0x11f;
-pub const THREAD_PORT: u32 = 0x203;
 
 #[derive(Debug, Clone, Copy)]
 pub struct GuestInputEvent {
@@ -72,11 +70,11 @@ pub struct Process64 {
     pub fb_height: u32,
     pub frame_dirty: bool,
     pub battery_percent: i32,
+    pub scheduler: Scheduler64,
+    pub mach: MachState64,
     fds: HashMap<i32, OpenFd>,
     next_fd: i32,
     mmap_cursor: u64,
-    next_mach_port: u32,
-    mach_queues: HashMap<u32, VecDeque<Vec<u8>>>,
     inputs: VecDeque<GuestInputEvent>,
 }
 
@@ -89,12 +87,25 @@ impl Process64 {
         firmware_root: Option<&Path>,
         data_root: &Path,
     ) -> io::Result<Self> {
+        Self::load_with_bus(executable_path, guest_exec_name, args, firmware_root, data_root, 100, None)
+    }
+
+    pub fn load_with_bus(
+        executable_path: &Path,
+        guest_exec_name: &str,
+        args: &[&str],
+        firmware_root: Option<&Path>,
+        data_root: &Path,
+        pid: u32,
+        bus: Option<Arc<Mutex<MachBus64>>>,
+    ) -> io::Result<Self> {
         let _ = fs::create_dir_all(data_root);
         let _ = fs::create_dir_all(data_root.join("var/mobile/Library/Preferences"));
         let _ = fs::create_dir_all(data_root.join("var/mobile/Library/Caches"));
         let _ = fs::create_dir_all(data_root.join("tmp"));
         let persona = Iphone8Persona::from_firmware_root(firmware_root);
         let mut cpu = Cpu::new();
+        cpu.enable_wall_clock_counter();
 
         // Map 64-bit Darwin CommPage at 0x0000_000f_ffff_c000
         cpu.mem
@@ -224,6 +235,9 @@ impl Process64 {
             cpu.st.x[2] = sp + 8 + ((argv_ptrs.len() as u64 + 1) * 8);
         }
 
+        let scheduler = Scheduler64::new(cpu.st.clone(), THREAD_PORT);
+        let mach = MachState64::new(pid, data_root.to_path_buf(), bus);
+
         Ok(Self {
             cpu,
             persona,
@@ -240,11 +254,11 @@ impl Process64 {
             fb_height: 0,
             frame_dirty: false,
             battery_percent: 100,
+            scheduler,
+            mach,
             fds: HashMap::new(),
             next_fd: 3,
             mmap_cursor: MMAP_START,
-            next_mach_port: 0x303,
-            mach_queues: HashMap::new(),
             inputs: VecDeque::new(),
         })
     }
@@ -256,14 +270,51 @@ impl Process64 {
         self.inputs.push_back(event);
     }
 
-    /// Runs the guest until `budget` instructions elapse, a frame yield occurs, or exit/fault.
+    /// Runs the guest cooperatively across threads until `budget` instructions elapse, a frame yield occurs,
+    /// all threads are idle waiting on external events, or exit/fault.
     pub fn run_slice(&mut self, mut budget: u64) -> Stop {
         while budget > 0 && self.exit_code.is_none() {
+            self.wake_ready_threads();
+            if !matches!(self.scheduler.threads[self.scheduler.current].wait, ThreadWait::Runnable) {
+                if !self.switch_to_next_runnable() {
+                    // All threads are blocked; if a timer deadline is imminent (<= 250ms), wait briefly for it
+                    let wait_cap = Instant::now() + Duration::from_millis(150);
+                    let mut woke = false;
+                    while let Some(dl) = self.next_wakeup_deadline() {
+                        let now = Instant::now();
+                        if dl > now + Duration::from_millis(250) || now >= wait_cap {
+                            break;
+                        }
+                        if dl > now {
+                            std::thread::sleep(dl.duration_since(now).min(Duration::from_millis(5)));
+                        }
+                        self.wake_ready_threads();
+                        if self.switch_to_next_runnable() {
+                            woke = true;
+                            break;
+                        }
+                    }
+                    if !woke {
+                        return Stop::Budget;
+                    }
+                }
+            }
+
+            let quantum = if self.scheduler.has_other_runnable() {
+                budget.min(THREAD_QUANTUM)
+            } else {
+                budget.min(1_000_000)
+            };
             let before = self.cpu.executed;
-            let stop = self.cpu.run(budget, u64::MAX);
+            let stop = self.cpu.run(quantum, u64::MAX);
             let spent = self.cpu.executed.saturating_sub(before).max(1);
             budget = budget.saturating_sub(spent);
             match stop {
+                Stop::Budget => {
+                    if self.scheduler.has_other_runnable() {
+                        let _ = self.switch_to_next_runnable();
+                    }
+                }
                 Stop::Svc(0x80) => {
                     self.handle_darwin_svc();
                 }
@@ -277,6 +328,354 @@ impl Process64 {
             }
         }
         Stop::Budget
+    }
+
+    fn next_wakeup_deadline(&self) -> Option<Instant> {
+        let a = self.scheduler.next_deadline();
+        let b = self.mach.next_timer_deadline();
+        match (a, b) {
+            (Some(x), Some(y)) => Some(x.min(y)),
+            (Some(x), None) | (None, Some(x)) => Some(x),
+            (None, None) => None,
+        }
+    }
+
+    fn switch_to_next_runnable(&mut self) -> bool {
+        let cur = self.scheduler.current;
+        self.scheduler.threads[cur].state = self.cpu.st.clone();
+        if let Some(next) = self.scheduler.pick_next_runnable() {
+            self.scheduler.current = next;
+            self.cpu.st = self.scheduler.threads[next].state.clone();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn wake_ready_threads(&mut self) {
+        self.mach.pump_events();
+        let now = Instant::now();
+        let mut cursor = self.mmap_cursor;
+        let mut alloc_fn = |mem: &mut Memory, size: u64| -> Option<u64> {
+            let aligned = ((size.max(1) as usize) + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
+            let mut base = (cursor + (PAGE_SIZE as u64 - 1)) & !((PAGE_SIZE as u64) - 1);
+            while base < MMAP_LIMIT && mem.is_mapped(base) {
+                base += PAGE_SIZE as u64;
+            }
+            if base + (aligned as u64) >= MMAP_LIMIT {
+                return None;
+            }
+            cursor = base + aligned as u64 + PAGE_SIZE as u64;
+            mem.map_anon(base, aligned as u64, PROT_R | PROT_W).ok()?;
+            Some(base)
+        };
+
+        for idx in 0..self.scheduler.threads.len() {
+            let wait = self.scheduler.threads[idx].wait.clone();
+            match wait {
+                ThreadWait::MachReceive {
+                    port_or_set,
+                    msg_addr,
+                    rcv_size,
+                    option,
+                    deadline,
+                } => {
+                    if let Some(msg) = self.mach.pop_message_for(port_or_set) {
+                        let kr = self.mach.deliver_to_guest(
+                            msg,
+                            msg_addr,
+                            rcv_size,
+                            option,
+                            &mut self.cpu.mem,
+                            &mut alloc_fn,
+                        );
+                        self.scheduler.threads[idx].wait = ThreadWait::Runnable;
+                        self.scheduler.threads[idx].state.x[0] = kr as u64;
+                        self.scheduler.threads[idx].state.set_carry(false);
+                        if idx == self.scheduler.current {
+                            self.cpu.st.x[0] = kr as u64;
+                            self.cpu.st.set_carry(false);
+                        }
+                    } else if deadline.is_some_and(|dl| now >= dl) {
+                        self.scheduler.threads[idx].wait = ThreadWait::Runnable;
+                        self.scheduler.threads[idx].state.x[0] = MACH_RCV_TIMED_OUT as u64;
+                        if idx == self.scheduler.current {
+                            self.cpu.st.x[0] = MACH_RCV_TIMED_OUT as u64;
+                        }
+                    }
+                }
+                ThreadWait::Ulock { addr, expected, deadline } => {
+                    let cur_val = self.cpu.mem.read32(addr).unwrap_or(expected);
+                    if cur_val != expected {
+                        self.scheduler.threads[idx].wait = ThreadWait::Runnable;
+                        self.scheduler.threads[idx].state.x[0] = 0;
+                        self.scheduler.threads[idx].state.set_carry(false);
+                    } else if deadline.is_some_and(|dl| now >= dl) {
+                        self.scheduler.threads[idx].wait = ThreadWait::Runnable;
+                        self.scheduler.threads[idx].state.x[0] = libc::ETIMEDOUT as u64;
+                        self.scheduler.threads[idx].state.set_carry(true);
+                    }
+                }
+                ThreadWait::PsynchCv { deadline, .. } => {
+                    if deadline.is_some_and(|dl| now >= dl) {
+                        self.scheduler.threads[idx].wait = ThreadWait::Runnable;
+                        self.scheduler.threads[idx].state.x[0] = libc::ETIMEDOUT as u64;
+                        self.scheduler.threads[idx].state.set_carry(true);
+                    }
+                }
+                ThreadWait::Semaphore { port, deadline } => {
+                    if let Some(cnt) = self.scheduler.semaphores.get_mut(&port) {
+                        if *cnt > 0 {
+                            *cnt -= 1;
+                            self.scheduler.threads[idx].wait = ThreadWait::Runnable;
+                            self.scheduler.threads[idx].state.x[0] = 0;
+                            continue;
+                        }
+                    }
+                    if deadline.is_some_and(|dl| now >= dl) {
+                        self.scheduler.threads[idx].wait = ThreadWait::Runnable;
+                        self.scheduler.threads[idx].state.x[0] = 49; // KERN_OPERATION_TIMED_OUT
+                    }
+                }
+                ThreadWait::Kevent {
+                    kq_fd,
+                    out_addr,
+                    max_events,
+                    mode,
+                    deadline,
+                } => {
+                    let ready = self.collect_ready_kevents(kq_fd, max_events, now);
+                    if !ready.is_empty() {
+                        let n = self.write_kevents_to_guest(out_addr, &ready, mode);
+                        self.scheduler.threads[idx].wait = ThreadWait::Runnable;
+                        self.scheduler.threads[idx].state.x[0] = n as u64;
+                        self.scheduler.threads[idx].state.set_carry(false);
+                    } else if deadline.is_some_and(|dl| now >= dl) {
+                        self.scheduler.threads[idx].wait = ThreadWait::Runnable;
+                        self.scheduler.threads[idx].state.x[0] = 0;
+                        self.scheduler.threads[idx].state.set_carry(false);
+                    }
+                }
+                ThreadWait::SleepUntil(dl) => {
+                    if now >= dl {
+                        self.scheduler.threads[idx].wait = ThreadWait::Runnable;
+                        self.scheduler.threads[idx].state.x[0] = 0;
+                        self.scheduler.threads[idx].state.set_carry(false);
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.mmap_cursor = cursor;
+
+        // Deliver ready EVFILT_MACHPORT (-8) events to kevent_id workloops once runnable
+        // setup/workloop threads have finished installing handlers and resuming connections.
+        let any_runnable = self
+            .scheduler
+            .threads
+            .iter()
+            .any(|t| matches!(t.wait, ThreadWait::Runnable));
+        if self.scheduler.bsdthread.wqthread != 0 && !any_runnable {
+            let mut pending_wl: Vec<(u64, [u8; 72], Option<(crate::mach::QueuedMachMsg, u32)>)> = Vec::new();
+            let kq_ids: Vec<u64> = self
+                .scheduler
+                .kqueues
+                .keys()
+                .copied()
+                .filter(|&id| id > 0xffff)
+                .collect();
+            for kq_id in kq_ids {
+                if let Some(kq) = self.scheduler.kqueues.get_mut(&kq_id) {
+                    for ev in &mut kq.events {
+                        if ev.filter == -8 && (ev.flags & 0x0008) == 0 && self.mach.has_message_for(ev.ident as u32) {
+                            let mut raw = [0u8; 72];
+                            raw[0..8].copy_from_slice(&ev.ident.to_le_bytes());
+                            raw[8..10].copy_from_slice(&ev.filter.to_le_bytes());
+                            // Clear input-only EV_ADD (0x0001), EV_DISABLE (0x0008), and EV_DISPATCH2/EV_VANISHED (0x0200)
+                            let out_flags = ev.flags & !(0x0001 | 0x0008 | 0x0200);
+                            raw[10..12].copy_from_slice(&out_flags.to_le_bytes());
+                            raw[12..16].copy_from_slice(&ev.qos.to_le_bytes());
+                            raw[16..24].copy_from_slice(&ev.udata.to_le_bytes());
+                            raw[24..28].copy_from_slice(&ev.fflags.to_le_bytes());
+                            raw[28..32].copy_from_slice(&ev.xflags.to_le_bytes());
+                            let popped = if (ev.fflags & 0x0002) != 0 {
+                                // Kernel-buffered EVFILT_MACHPORT (MACH_RCV_MSG): deliver message in ext[0..1]
+                                self.mach
+                                    .pop_message_for(ev.ident as u32)
+                                    .map(|m| (m, ev.fflags))
+                            } else {
+                                raw[32..40].copy_from_slice(&1i64.to_le_bytes());
+                                None
+                            };
+                            if (ev.flags & 0x0090) != 0 {
+                                // EV_DISPATCH (0x80) or EV_ONESHOT (0x10): disable until re-enabled
+                                ev.flags |= 0x0008;
+                            }
+                            pending_wl.push((kq_id, raw, popped));
+                        }
+                    }
+                }
+            }
+            for (kq_id, raw_ev, popped) in pending_wl {
+                self.spawn_workloop_event_thread_with_msg(kq_id, raw_ev, popped);
+            }
+        }
+    }
+
+    fn spawn_workloop_event_thread(&mut self, kq_id: u64, raw_ev: &[u8; 72]) {
+        self.spawn_workloop_event_thread_with_msg(kq_id, *raw_ev, None);
+    }
+
+    fn spawn_workloop_event_thread_with_msg(
+        &mut self,
+        kq_id: u64,
+        mut raw_ev: [u8; 72],
+        popped_msg: Option<(crate::mach::QueuedMachMsg, u32)>,
+    ) {
+        if self.scheduler.bsdthread.wqthread == 0 {
+            return;
+        }
+        let active_wq = self
+            .scheduler
+            .threads
+            .iter()
+            .filter(|t| t.is_workq && !matches!(t.wait, ThreadWait::Terminated))
+            .count();
+        if active_wq >= 8 {
+            return;
+        }
+        let stack_size: u64 = 512 * 1024;
+        let pthsize = self.scheduler.bsdthread.pthsize.max(16384);
+        let total = PAGE_SIZE as u64 + stack_size + pthsize;
+        if let Ok(base) = self.alloc_vm_aligned(0, total, 0, PROT_R | PROT_W, false) {
+            let st_top = (base + PAGE_SIZE as u64 + stack_size) & !15;
+            let kev_addr = (st_top - 96) & !15;
+            let tport = self.mach.alloc_port();
+            let _ = self.cpu.mem.write64(st_top, 0x5448_5244);
+            let _ = self.cpu.mem.write64(st_top + 0xf0, st_top);
+            let _ = self.cpu.mem.write64(st_top + 0xf8, tport as u64);
+            let _ = self.cpu.mem.write64(kev_addr - 8, kq_id);
+            let mut sp = (kev_addr - 64) & !15;
+            if let Some((msg, rcv_opt)) = popped_msg {
+                let msg_buf_size = (msg.bytes.len() + 128).max(4096).min(65536);
+                let msg_buf = (kev_addr - 16 - (msg_buf_size as u64)) & !15;
+                let msg_len = msg.bytes.len() as u64;
+                let mut cursor = self.mmap_cursor;
+                let mut alloc_fn = |mem: &mut Memory, size: u64| -> Option<u64> {
+                    let aligned = ((size.max(1) as usize) + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
+                    let mut va = (cursor + (PAGE_SIZE as u64 - 1)) & !((PAGE_SIZE as u64) - 1);
+                    while va < MMAP_LIMIT && mem.is_mapped(va) {
+                        va += PAGE_SIZE as u64;
+                    }
+                    if va + (aligned as u64) >= MMAP_LIMIT {
+                        return None;
+                    }
+                    cursor = va + aligned as u64 + PAGE_SIZE as u64;
+                    mem.map_anon(va, aligned as u64, PROT_R | PROT_W).ok()?;
+                    Some(va)
+                };
+                let dest_port = msg.dest_port;
+                let kr = self.mach.deliver_to_guest(
+                    msg,
+                    msg_buf,
+                    msg_buf_size,
+                    rcv_opt,
+                    &mut self.cpu.mem,
+                    &mut alloc_fn,
+                );
+                self.mmap_cursor = cursor;
+                raw_ev[24..28].copy_from_slice(&kr.to_le_bytes());              // fflags = mach_msg_return_t (0 = MACH_MSG_SUCCESS)
+                raw_ev[32..40].copy_from_slice(&(dest_port as i64).to_le_bytes()); // data = port name
+                raw_ev[40..48].copy_from_slice(&msg_buf.to_le_bytes());         // ext[0] = msg_addr
+                raw_ev[48..56].copy_from_slice(&msg_len.to_le_bytes());         // ext[1] = msgh_size
+                sp = (msg_buf - 64) & !15;
+            }
+            let _ = self.cpu.mem.write_bytes(kev_addr, &raw_ev);
+            let mut st = State::new();
+            st.pc = self.scheduler.bsdthread.wqthread;
+            st.sp = sp;
+            st.x[0] = st_top;
+            st.x[1] = tport as u64;
+            st.x[2] = base + PAGE_SIZE as u64;
+            st.x[3] = kev_addr;
+            // WQ_FLAG_THREAD_WORKLOOP (0x400000) | WQ_FLAG_THREAD_KEVENT (0x80000) | WQ_FLAG_THREAD_NEWSPI (0x40000) | QOS_CLASS_DEFAULT (0x15)
+            st.x[4] = 0x004c_0015;
+            st.x[5] = 1;
+            st.tpidrro_el0 = st_top + 0xf0;
+            st.tpidr_el0 = st_top + 0xf0;
+            self.scheduler.spawn_thread(st, tport, base, stack_size, true);
+        }
+    }
+
+    fn collect_ready_kevents(&mut self, kq_fd: u64, max_events: usize, now: Instant) -> Vec<KeventEntry> {
+        let mut ready = Vec::new();
+        let Some(kq) = self.scheduler.kqueues.get_mut(&kq_fd) else {
+            return ready;
+        };
+        for ev in &mut kq.events {
+            if ready.len() >= max_events {
+                break;
+            }
+            let mut fire = ev.triggered;
+            if !fire && ev.filter == -7 {
+                // EVFILT_TIMER
+                if let Some(dl) = ev.timer_deadline {
+                    if now >= dl {
+                        fire = true;
+                        let period_ms = (ev.data.max(1) as u64).min(10_000);
+                        ev.timer_deadline = Some(now + Duration::from_millis(period_ms));
+                    }
+                }
+            }
+            if !fire && ev.filter == -8 && kq_fd <= 0xffff {
+                // EVFILT_MACHPORT on classic kqueue fd (kevent_id workloops deliver kernel-buffered via wake_ready_threads)
+                if self.mach.has_message_for(ev.ident as u32) {
+                    fire = true;
+                }
+            }
+            if fire {
+                ev.triggered = false;
+                ready.push(ev.clone());
+            }
+        }
+        ready
+    }
+
+    fn write_kevents_to_guest(&mut self, out_addr: u64, events: &[KeventEntry], mode: KeventMode) -> usize {
+        if out_addr == 0 {
+            return 0;
+        }
+        let elem_size = match mode {
+            KeventMode::Standard => 32usize,
+            KeventMode::Kevent64 => 48usize,
+            KeventMode::KeventQos => 72usize,
+        };
+        for (i, ev) in events.iter().enumerate() {
+            let mut buf = vec![0u8; elem_size];
+            buf[0..8].copy_from_slice(&ev.ident.to_le_bytes());
+            buf[8..10].copy_from_slice(&ev.filter.to_le_bytes());
+            buf[10..12].copy_from_slice(&ev.flags.to_le_bytes());
+            if mode == KeventMode::KeventQos {
+                buf[12..16].copy_from_slice(&ev.qos.to_le_bytes());
+                buf[16..24].copy_from_slice(&ev.udata.to_le_bytes());
+                buf[24..28].copy_from_slice(&ev.fflags.to_le_bytes());
+                buf[28..32].copy_from_slice(&ev.xflags.to_le_bytes());
+                buf[32..40].copy_from_slice(&ev.data.to_le_bytes());
+                for j in 0..4 {
+                    buf[40 + j * 8..48 + j * 8].copy_from_slice(&ev.ext[j].to_le_bytes());
+                }
+            } else {
+                buf[12..16].copy_from_slice(&ev.fflags.to_le_bytes());
+                buf[16..24].copy_from_slice(&ev.data.to_le_bytes());
+                buf[24..32].copy_from_slice(&ev.udata.to_le_bytes());
+                if elem_size >= 48 {
+                    buf[32..40].copy_from_slice(&ev.ext[0].to_le_bytes());
+                    buf[40..48].copy_from_slice(&ev.ext[1].to_le_bytes());
+                }
+            }
+            let _ = self.cpu.mem.write_bytes(out_addr + (i * elem_size) as u64, &buf);
+        }
+        events.len()
     }
 
     fn resolve_guest_path(&self, guest_path: &str) -> PathBuf {
@@ -687,8 +1086,9 @@ impl Process64 {
                 }
             }
             20 => {
-                self.set_bsd_ok(100);
-                self.record_syscall(pc, num, "getpid", 100);
+                let pid = self.mach.pid as u64;
+                self.set_bsd_ok(pid);
+                self.record_syscall(pc, num, "getpid", pid as i64);
             }
             24 | 25 => {
                 // getuid / geteuid -> mobile (501)
@@ -1002,6 +1402,45 @@ impl Process64 {
                 self.set_bsd_err(93);
                 self.record_syscall(pc, num, "getxattr", -93);
             }
+            266 => {
+                // shm_open(name, oflag, mode)
+                let name_ptr = self.cpu.st.x[0];
+                let oflag = self.cpu.st.x[1] as i32;
+                let Ok(raw) = self.cpu.mem.read_cstr(name_ptr, 256) else {
+                    self.set_bsd_err(libc::EFAULT);
+                    return;
+                };
+                let safe = String::from_utf8_lossy(&raw)
+                    .trim_start_matches('/')
+                    .replace('/', "_");
+                let shm_dir = self.data_root.join("tmp/shm");
+                let _ = fs::create_dir_all(&shm_dir);
+                let host = shm_dir.join(if safe.is_empty() { "default" } else { &safe });
+                let create = (oflag & libc::O_CREAT) != 0;
+                let res = fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create(create)
+                    .open(&host);
+                match res {
+                    Ok(f) => {
+                        let fd = self.next_fd;
+                        self.next_fd += 1;
+                        self.fds.insert(fd, OpenFd::File(f, host.to_string_lossy().into_owned()));
+                        self.set_bsd_ok(fd as u64);
+                        self.record_syscall(pc, num, "shm_open", fd as i64);
+                    }
+                    Err(_) => {
+                        self.set_bsd_err(libc::ENOENT);
+                        self.record_syscall(pc, num, "shm_open", -libc::ENOENT as i64);
+                    }
+                }
+            }
+            267 => {
+                // shm_unlink
+                self.set_bsd_ok(0);
+                self.record_syscall(pc, num, "shm_unlink", 0);
+            }
             274 => {
                 // sysctlbyname(name_ptr, namelen, oldp, oldlenp, newp, newlen)
                 let name_ptr = self.cpu.st.x[0];
@@ -1043,6 +1482,71 @@ impl Process64 {
                 self.set_bsd_err(libc::EINVAL);
                 self.record_syscall(pc, num, "shared_region_check_np", -libc::EINVAL as i64);
             }
+            301 => {
+                // __psynch_mutexwait(mutex, mgen, ugen, tid, flags)
+                let mutex = self.cpu.st.x[0];
+                let tid = self.scheduler.current_tid();
+                if let Some(&owner) = self.scheduler.mutex_owners.get(&mutex) {
+                    if owner != tid {
+                        let cur = self.scheduler.current;
+                        self.scheduler.threads[cur].wait = ThreadWait::PsynchMutex { addr: mutex };
+                        self.record_syscall(pc, num, "psynch_mutexwait(block)", mutex as i64);
+                        return;
+                    }
+                }
+                self.scheduler.mutex_owners.insert(mutex, tid);
+                self.set_bsd_ok(0);
+                self.record_syscall(pc, num, "psynch_mutexwait", 0);
+            }
+            302 => {
+                // __psynch_mutexdrop(mutex, mgen, ugen, tid, flags)
+                let mutex = self.cpu.st.x[0];
+                self.scheduler.mutex_owners.remove(&mutex);
+                self.scheduler.wake_psynch_mutex(mutex);
+                self.set_bsd_ok(0);
+                self.record_syscall(pc, num, "psynch_mutexdrop", 0);
+            }
+            303 => {
+                // __psynch_cvbroad
+                let cond = self.cpu.st.x[0];
+                self.scheduler.wake_psynch_cv(cond, true);
+                self.set_bsd_ok(0);
+                self.record_syscall(pc, num, "psynch_cvbroad", 0);
+            }
+            304 => {
+                // __psynch_cvsignal
+                let cond = self.cpu.st.x[0];
+                self.scheduler.wake_psynch_cv(cond, false);
+                self.set_bsd_ok(0);
+                self.record_syscall(pc, num, "psynch_cvsignal", 0);
+            }
+            305 => {
+                // __psynch_cvwait(cv, cvlsgen, cvugen, mutex, mugen, flags, sec, nsec)
+                let cond = self.cpu.st.x[0];
+                let mutex = self.cpu.st.x[3];
+                let sec = self.cpu.st.x[6] as i64;
+                let nsec = self.cpu.st.x[7] as i64;
+                self.scheduler.mutex_owners.remove(&mutex);
+                self.scheduler.wake_psynch_mutex(mutex);
+                let deadline = if sec > 0 || nsec > 0 {
+                    let ms = (sec.max(0) as u64).saturating_mul(1000) + (nsec.max(0) as u64) / 1_000_000;
+                    Some(Instant::now() + Duration::from_millis(ms.min(5000)))
+                } else {
+                    None
+                };
+                let cur = self.scheduler.current;
+                self.scheduler.threads[cur].wait = ThreadWait::PsynchCv {
+                    cond_addr: cond,
+                    mutex_addr: mutex,
+                    deadline,
+                };
+                self.record_syscall(pc, num, "psynch_cvwait", cond as i64);
+            }
+            306 | 307 | 308 | 309 | 310 => {
+                // __psynch_rw_rdlock / wrlock / unlock / downgrade / upgrade
+                self.set_bsd_ok(0);
+                self.record_syscall(pc, num, "psynch_rw", 0);
+            }
             322 | 331 | 483 | 494 | 499 => {
                 // iopolicysys / disable_threadsignal / csrctl / persona / work_interval_ctl
                 self.set_bsd_ok(0);
@@ -1053,12 +1557,29 @@ impl Process64 {
                 self.set_bsd_ok(0);
                 self.record_syscall(pc, num, "issetugid", 0);
             }
+            334 | 423 => {
+                // __semwait_signal(cond_sem, mutex_sem, timeout, relative, tv_sec, tv_nsec)
+                let has_timeout = self.cpu.st.x[2] != 0;
+                let sec = self.cpu.st.x[4] as i64;
+                let nsec = self.cpu.st.x[5] as i64;
+                if has_timeout && (sec > 0 || nsec > 0) {
+                    let us = (sec.max(0) as u64).saturating_mul(1_000_000) + (nsec.max(0) as u64) / 1000;
+                    let cur = self.scheduler.current;
+                    self.scheduler.threads[cur].wait =
+                        ThreadWait::SleepUntil(Instant::now() + Duration::from_micros(us.min(200_000)));
+                    self.record_syscall(pc, num, "semwait_signal(sleep)", us as i64);
+                } else {
+                    self.set_bsd_ok(0);
+                    self.record_syscall(pc, num, "semwait_signal", 0);
+                }
+            }
             336 => {
                 // proc_info(callnum, pid, flavor, arg, buffer, buffersize)
                 let callnum = self.cpu.st.x[0] as u32;
+                let pid = self.cpu.st.x[1] as u32;
                 let flavor = self.cpu.st.x[2] as u32;
                 let buf = self.cpu.st.x[4];
-                let bufsz = self.cpu.st.x[5] as usize;
+                let bufsz = (self.cpu.st.x[5] as usize).min(4096);
                 if callnum == 2 && flavor == 11 && buf != 0 && bufsz > 0 {
                     // PROC_INFO_CALL_PIDINFO + PROC_PIDPATHINFO
                     let mut b = self.guest_exec_path.as_bytes().to_vec();
@@ -1067,9 +1588,26 @@ impl Process64 {
                     let _ = self.cpu.mem.write_bytes(buf, &b[..n]);
                     self.set_bsd_ok(n as u64);
                     self.record_syscall(pc, num, "proc_info(PIDPATH)", n as i64);
+                } else if callnum == 2 && flavor == 17 && buf != 0 && bufsz >= 24 {
+                    // PROC_INFO_CALL_PIDINFO + PROC_PIDUNIQIDENTIFIERINFO (64 bytes)
+                    let mut out = vec![0u8; bufsz];
+                    let eff_pid = if pid == 0 { self.mach.pid } else { pid } as u64;
+                    out[0..8].copy_from_slice(&0x1567_7000_0000_0001u64.to_le_bytes());
+                    out[8..16].copy_from_slice(&eff_pid.to_le_bytes());
+                    out[16..24].copy_from_slice(&eff_pid.to_le_bytes()); // p_uniqueid
+                    if bufsz >= 32 {
+                        out[24..32].copy_from_slice(&1u64.to_le_bytes()); // p_puniqueid
+                    }
+                    let _ = self.cpu.mem.write_bytes(buf, &out);
+                    self.set_bsd_ok(bufsz as u64);
+                    self.record_syscall(pc, num, "proc_info(UNIQID)", bufsz as i64);
+                } else if callnum == 2 && buf != 0 && bufsz > 0 {
+                    let _ = self.cpu.mem.write_bytes(buf, &vec![0u8; bufsz]);
+                    self.set_bsd_ok(bufsz as u64);
+                    self.record_syscall(pc, num, "proc_info(PIDINFO)", bufsz as i64);
                 } else {
                     if buf != 0 && bufsz > 0 {
-                        let _ = self.cpu.mem.write_bytes(buf, &vec![0u8; bufsz.min(4096)]);
+                        let _ = self.cpu.mem.write_bytes(buf, &vec![0u8; bufsz]);
                     }
                     self.set_bsd_ok(0);
                     self.record_syscall(pc, num, "proc_info", 0);
@@ -1198,20 +1736,347 @@ impl Process64 {
                 self.set_bsd_ok(1);
                 self.record_syscall(pc, num, "getfsstat64", 1);
             }
-            366 => {
-                // bsdthread_register: PTHREAD_FEATURE_DISPATCHFUNC | QOS_MAINTENANCE | QOS_DEFAULT | WORKQ_KEVENT
-                self.set_bsd_ok(0x4000_007f);
-                self.record_syscall(pc, num, "bsdthread_register", 0x4000_007f);
+            360 => {
+                // bsdthread_create(func, func_arg, stack, pthread, flags)
+                let func = self.cpu.st.x[0];
+                let arg = self.cpu.st.x[1];
+                let stack_arg = self.cpu.st.x[2];
+                let pthread_arg = self.cpu.st.x[3];
+                let flags = self.cpu.st.x[4] as u32;
+                let custom_stack = (flags & 0x0100_0000) != 0;
+                let stack_size = if custom_stack {
+                    512 * 1024
+                } else {
+                    stack_arg.clamp(64 * 1024, 4 * 1024 * 1024)
+                };
+                let pthsize = self.scheduler.bsdthread.pthsize.max(16384);
+                let (pthread_addr, stack_base, sp) = if custom_stack && pthread_arg != 0 {
+                    (pthread_arg, stack_arg.saturating_sub(stack_size), stack_arg & !15)
+                } else {
+                    let total = PAGE_SIZE as u64 + stack_size + pthsize;
+                    match self.alloc_vm_aligned(0, total, 0, PROT_R | PROT_W, false) {
+                        Ok(base) => {
+                            let st_top = (base + PAGE_SIZE as u64 + stack_size) & !15;
+                            (st_top, base, st_top)
+                        }
+                        Err(e) => {
+                            self.set_bsd_err(e);
+                            self.record_syscall(pc, num, "bsdthread_create", -e as i64);
+                            return;
+                        }
+                    }
+                };
+                let tport = self.mach.alloc_port();
+                // Populate TSD slot 0 (pthread_self) and slot 1 (mach_thread_self) as XNU bsdthread_create does.
+                let _ = self.cpu.mem.write64(pthread_addr + 0xf0, pthread_addr);
+                let _ = self.cpu.mem.write64(pthread_addr + 0xf8, tport as u64);
+                let mut st = State::new();
+                st.pc = self.scheduler.bsdthread.threadstart;
+                st.sp = sp;
+                st.x[0] = pthread_addr;
+                st.x[1] = tport as u64;
+                st.x[2] = func;
+                st.x[3] = arg;
+                st.x[4] = stack_size;
+                st.x[5] = flags as u64;
+                st.tpidrro_el0 = pthread_addr + 0xf0;
+                st.tpidr_el0 = pthread_addr + 0xf0;
+                let tid = self.scheduler.spawn_thread(st, tport, stack_base, stack_size, false);
+                self.set_bsd_ok(pthread_addr);
+                self.record_syscall(pc, num, "bsdthread_create", tid as i64);
             }
-            367 | 368 => {
-                // workq_open / workq_kernreturn
+            361 => {
+                // bsdthread_terminate(stackaddr, freesize, port, sem)
+                let cur = self.scheduler.current;
+                self.scheduler.threads[cur].wait = ThreadWait::Terminated;
+                let sem = self.cpu.st.x[3] as u32;
+                if sem != 0 {
+                    *self.scheduler.semaphores.entry(sem).or_insert(0) += 1;
+                    self.scheduler.wake_semaphore(sem, false);
+                }
+                self.record_syscall(pc, num, "bsdthread_terminate", cur as i64);
+            }
+            362 => {
+                // kqueue()
+                let fd = self.scheduler.next_kq_fd;
+                self.scheduler.next_kq_fd += 1;
+                self.scheduler.kqueues.insert(fd as u64, KqueueState::default());
+                self.set_bsd_ok(fd as u64);
+                self.record_syscall(pc, num, "kqueue", fd as i64);
+            }
+            363 | 369 | 374 | 375 => {
+                // kevent / kevent64 / kevent_qos / kevent_id
+                let mode = match num {
+                    363 => KeventMode::Standard,
+                    369 => KeventMode::Kevent64,
+                    _ => KeventMode::KeventQos,
+                };
+                let kq_id: u64 = if num == 375 {
+                    self.cpu.st.x[0] // full 64-bit kqueue_id_t (dispatch_workloop_t pointer!)
+                } else {
+                    (self.cpu.st.x[0] as i32) as i64 as u64
+                };
+                let changelist = self.cpu.st.x[1];
+                let nchanges = (self.cpu.st.x[2] as usize).min(64);
+                let eventlist = self.cpu.st.x[3];
+                let nevents = (self.cpu.st.x[4] as usize).min(64);
+                let elem_size = match mode {
+                    KeventMode::Standard => 32usize,
+                    KeventMode::Kevent64 => 48usize,
+                    KeventMode::KeventQos => 72usize, // sizeof(struct kevent_qos_s) == 0x48
+                };
+                let now = Instant::now();
+                let mut changes = Vec::with_capacity(nchanges);
+                let mut raw_changes: Vec<[u8; 72]> = Vec::new();
+                for i in 0..nchanges {
+                    let mut buf = vec![0u8; elem_size];
+                    if self.cpu.mem.read_bytes(changelist + (i * elem_size) as u64, &mut buf).is_ok() {
+                        if elem_size == 72 {
+                            let mut raw = [0u8; 72];
+                            raw.copy_from_slice(&buf);
+                            raw_changes.push(raw);
+                        }
+                        let ident = u64::from_le_bytes(buf[0..8].try_into().unwrap());
+                        let filter = i16::from_le_bytes(buf[8..10].try_into().unwrap());
+                        let flags = u16::from_le_bytes(buf[10..12].try_into().unwrap());
+                        let (qos, fflags, xflags, data, udata, ext) = if mode == KeventMode::KeventQos {
+                            let qos = i32::from_le_bytes(buf[12..16].try_into().unwrap());
+                            let udata = u64::from_le_bytes(buf[16..24].try_into().unwrap());
+                            let fflags = u32::from_le_bytes(buf[24..28].try_into().unwrap());
+                            let xflags = u32::from_le_bytes(buf[28..32].try_into().unwrap());
+                            let data = i64::from_le_bytes(buf[32..40].try_into().unwrap());
+                            let ext = [
+                                u64::from_le_bytes(buf[40..48].try_into().unwrap()),
+                                u64::from_le_bytes(buf[48..56].try_into().unwrap()),
+                                u64::from_le_bytes(buf[56..64].try_into().unwrap()),
+                                u64::from_le_bytes(buf[64..72].try_into().unwrap()),
+                            ];
+                            (qos, fflags, xflags, data, udata, ext)
+                        } else {
+                            let fflags = u32::from_le_bytes(buf[12..16].try_into().unwrap());
+                            let data = i64::from_le_bytes(buf[16..24].try_into().unwrap());
+                            let udata = u64::from_le_bytes(buf[24..32].try_into().unwrap());
+                            let mut ext = [0u64; 4];
+                            if elem_size >= 48 {
+                                ext[0] = u64::from_le_bytes(buf[32..40].try_into().unwrap());
+                                ext[1] = u64::from_le_bytes(buf[40..48].try_into().unwrap());
+                            }
+                            (0, fflags, 0, data, udata, ext)
+                        };
+                        changes.push((ident, filter, flags, qos, fflags, xflags, data, udata, ext));
+                    }
+                }
+                // Handle EVFILT_WORKLOOP (-17) thread requests on kevent_id (375):
+                // XNU places full 64-bit kq_id at [kev_addr - 8], 72-byte kevent_qos_s at kev_addr,
+                // and invokes __pthread_wqthread with WQ_FLAG_THREAD_WORKLOOP | WQ_FLAG_THREAD_KEVENT | NEWSPI.
+                let mut wl_events_to_spawn: Vec<[u8; 72]> = Vec::new();
+                if num == 375 && self.scheduler.bsdthread.wqthread != 0 {
+                    for (idx, (_, filter, flags, _, _, _, _, _, _)) in changes.iter().enumerate() {
+                        if *filter == -17 && (*flags & 0x0001) != 0 && (*flags & 0x0002) == 0 {
+                            if let Some(raw) = raw_changes.get(idx) {
+                                wl_events_to_spawn.push(*raw);
+                            }
+                        }
+                    }
+                }
+                let kq = self.scheduler.kqueues.entry(kq_id).or_default();
+                for (ident, filter, flags, qos, fflags, xflags, data, udata, ext) in changes {
+                    if (flags & 0x0002) != 0 {
+                        // EV_DELETE
+                        kq.events.retain(|e| !(e.ident == ident && e.filter == filter));
+                        continue;
+                    }
+                    let triggered = filter == -10 && (fflags & 0x0400_0000) != 0; // EVFILT_USER + NOTE_TRIGGER
+                    let timer_deadline = if filter == -7 {
+                        let ms = (data.max(1) as u64).min(10_000);
+                        Some(now + Duration::from_millis(ms))
+                    } else {
+                        None
+                    };
+                    if let Some(existing) = kq.events.iter_mut().find(|e| e.ident == ident && e.filter == filter) {
+                        existing.flags = if (flags & 0x0004) != 0 { flags & !0x0008 } else { flags };
+                        existing.qos = qos;
+                        existing.fflags = fflags;
+                        existing.xflags = xflags;
+                        existing.data = data;
+                        existing.udata = udata;
+                        existing.ext = ext;
+                        if triggered {
+                            existing.triggered = true;
+                        }
+                        if timer_deadline.is_some() {
+                            existing.timer_deadline = timer_deadline;
+                        }
+                    } else if (flags & 0x0001) != 0 {
+                        // EV_ADD
+                        kq.events.push(KeventEntry {
+                            ident,
+                            filter,
+                            flags,
+                            qos,
+                            fflags,
+                            xflags,
+                            data,
+                            udata,
+                            ext,
+                            triggered,
+                            timer_deadline,
+                        });
+                    }
+                }
+                for raw_ev in wl_events_to_spawn {
+                    self.spawn_workloop_event_thread(kq_id, &raw_ev);
+                }
+                if nevents == 0 {
+                    self.set_bsd_ok(0);
+                    self.record_syscall(pc, num, "kevent(update)", 0);
+                } else {
+                    let ready = self.collect_ready_kevents(kq_id, nevents, now);
+                    if !ready.is_empty() {
+                        let n = self.write_kevents_to_guest(eventlist, &ready, mode);
+                        self.set_bsd_ok(n as u64);
+                        self.record_syscall(pc, num, "kevent", n as i64);
+                    } else {
+                        self.set_bsd_ok(0);
+                        self.record_syscall(pc, num, "kevent(empty)", 0);
+                    }
+                }
+            }
+            366 => {
+                // bsdthread_register(threadstart, wqthread, pthsize, dummy, targetconc_ptr, dispatchqueue_offset)
+                self.scheduler.bsdthread.threadstart = self.cpu.st.x[0];
+                self.scheduler.bsdthread.wqthread = self.cpu.st.x[1];
+                self.scheduler.bsdthread.pthsize = self.cpu.st.x[2];
+                self.scheduler.bsdthread.targetconc_ptr = self.cpu.st.x[4];
+                self.scheduler.bsdthread.dispatchqueue_offset = self.cpu.st.x[5];
+                self.scheduler.bsdthread.registered = true;
+                self.set_bsd_ok(0x4000_00ff);
+                self.record_syscall(pc, num, "bsdthread_register", 0x4000_00ff);
+            }
+            367 => {
+                // workq_open()
                 self.set_bsd_ok(0);
-                self.record_syscall(pc, num, "workq", 0);
+                self.record_syscall(pc, num, "workq_open", 0);
+            }
+            368 => {
+                // workq_kernreturn(options, item, affinity, prio)
+                let options = self.cpu.st.x[0] as u32;
+                let item = self.cpu.st.x[1];
+                let prio = self.cpu.st.x[3] as u32;
+                const WQOPS_QUEUE_REQTHREADS: u32 = 0x08;
+                const WQOPS_QUEUE_REQTHREADS2: u32 = 0x10;
+                const WQOPS_THREAD_RETURN: u32 = 0x04;
+                if (options == WQOPS_QUEUE_REQTHREADS || options == WQOPS_QUEUE_REQTHREADS2)
+                    && self.scheduler.bsdthread.wqthread != 0
+                {
+                    let count = (item as usize).clamp(1, 2);
+                    let active_wq = self.scheduler.threads.iter().filter(|t| t.is_workq && !matches!(t.wait, ThreadWait::Terminated)).count();
+                    if active_wq < 4 {
+                        for _ in 0..count {
+                            let stack_size: u64 = 512 * 1024;
+                            let pthsize = self.scheduler.bsdthread.pthsize.max(16384);
+                            let total = PAGE_SIZE as u64 + stack_size + pthsize;
+                            if let Ok(base) = self.alloc_vm_aligned(0, total, 0, PROT_R | PROT_W, false) {
+                                let st_top = (base + PAGE_SIZE as u64 + stack_size) & !15;
+                                let tport = self.mach.alloc_port();
+                                let _ = self.cpu.mem.write64(st_top, 0x5448_5244); // _PTHREAD_STRUCT_SIG
+                                let _ = self.cpu.mem.write64(st_top + 0xf0, st_top);
+                                let _ = self.cpu.mem.write64(st_top + 0xf8, tport as u64);
+                                let mut st = State::new();
+                                st.pc = self.scheduler.bsdthread.wqthread;
+                                st.sp = st_top;
+                                st.x[0] = st_top;
+                                st.x[1] = tport as u64;
+                                st.x[2] = base + PAGE_SIZE as u64; // bottom of stack
+                                st.x[3] = 0; // keventlist
+                                let qos_class: u32 = match prio & 0xffff {
+                                    0x05 | 0x09 | 0x11 | 0x15 | 0x19 | 0x21 => prio & 0xffff,
+                                    _ => {
+                                        let bits = (prio >> 8) & 0x3f;
+                                        if bits & 0x20 != 0 {
+                                            0x21 // QOS_CLASS_USER_INTERACTIVE
+                                        } else if bits & 0x10 != 0 {
+                                            0x19 // QOS_CLASS_USER_INITIATED
+                                        } else if bits & 0x08 != 0 {
+                                            0x15 // QOS_CLASS_DEFAULT
+                                        } else if bits & 0x04 != 0 {
+                                            0x11 // QOS_CLASS_UTILITY
+                                        } else if bits & 0x02 != 0 {
+                                            0x09 // QOS_CLASS_BACKGROUND
+                                        } else if bits & 0x01 != 0 {
+                                            0x05 // QOS_CLASS_MAINTENANCE
+                                        } else {
+                                            0x15 // QOS_CLASS_DEFAULT
+                                        }
+                                    }
+                                };
+                                let overcommit = if (prio & 0x8000_0000) != 0 { 0x0001_0000 } else { 0 };
+                                st.x[4] = 0x0004_0000 | overcommit | (qos_class as u64); // WQ_FLAG_THREAD_NEWSPI | qos_class
+                                st.x[5] = 0;
+                                st.tpidrro_el0 = st_top + 0xf0;
+                                st.tpidr_el0 = st_top + 0xf0;
+                                self.scheduler.spawn_thread(st, tport, base, stack_size, true);
+                            }
+                        }
+                    }
+                    self.set_bsd_ok(0);
+                    self.record_syscall(pc, num, "workq_reqthreads", count as i64);
+                } else if matches!(options, WQOPS_THREAD_RETURN | 0x40 | 0x100) {
+                    let cur = self.scheduler.current;
+                    if self.scheduler.threads[cur].is_workq {
+                        self.scheduler.threads[cur].wait = ThreadWait::Terminated;
+                    } else {
+                        self.set_bsd_ok(0);
+                    }
+                    self.record_syscall(pc, num, "workq_thread_return", options as i64);
+                } else {
+                    self.set_bsd_ok(0);
+                    self.record_syscall(pc, num, "workq_kernreturn", options as i64);
+                }
             }
             372 => {
                 // thread_selfid
-                self.set_bsd_ok(1001);
-                self.record_syscall(pc, num, "thread_selfid", 1001);
+                let tid = self.scheduler.current_tid();
+                self.set_bsd_ok(tid);
+                self.record_syscall(pc, num, "thread_selfid", tid as i64);
+            }
+            478 => {
+                // bsdthread_ctl
+                self.set_bsd_ok(0);
+                self.record_syscall(pc, num, "bsdthread_ctl", 0);
+            }
+            515 => {
+                // ulock_wait(operation, addr, value, timeout_us)
+                let addr = self.cpu.st.x[1];
+                let expected = self.cpu.st.x[2] as u32;
+                let timeout_us = self.cpu.st.x[3];
+                let cur_val = self.cpu.mem.read32(addr).unwrap_or(0);
+                if cur_val != expected {
+                    self.set_bsd_ok(0);
+                    self.record_syscall(pc, num, "ulock_wait(changed)", 0);
+                } else {
+                    let deadline = if timeout_us > 0 {
+                        Some(Instant::now() + Duration::from_micros(timeout_us.min(200_000)))
+                    } else {
+                        Some(Instant::now() + Duration::from_millis(50))
+                    };
+                    let cur = self.scheduler.current;
+                    self.scheduler.threads[cur].wait = ThreadWait::Ulock {
+                        addr,
+                        expected,
+                        deadline,
+                    };
+                    self.record_syscall(pc, num, "ulock_wait(block)", addr as i64);
+                }
+            }
+            516 => {
+                // ulock_wake(operation, addr, wake_value)
+                let op = self.cpu.st.x[0] as u32;
+                let addr = self.cpu.st.x[1];
+                let wake_all = (op & 0x0000_0100) != 0; // ULF_WAKE_ALL
+                let woken = self.scheduler.wake_ulock(addr, wake_all);
+                self.set_bsd_ok(0);
+                self.record_syscall(pc, num, "ulock_wake", woken as i64);
             }
             381 => {
                 // __sandbox_ms -> 0 (allowed)
@@ -1330,8 +2195,9 @@ impl Process64 {
         match num {
             -3 | -4 => {
                 // mach_absolute_time_kernel / mach_continuous_time_kernel
-                self.cpu.st.x[0] = self.cpu.executed;
-                self.record_syscall(pc, num, "mach_absolute_time", self.cpu.executed as i64);
+                let t = self.cpu.counter_ticks();
+                self.cpu.st.x[0] = t;
+                self.record_syscall(pc, num, "mach_absolute_time", t as i64);
             }
             -10 => {
                 // _kernelrpc_mach_vm_allocate_trap(target, addr_ptr, size, flags)
@@ -1386,28 +2252,62 @@ impl Process64 {
                     }
                 }
             }
-            -16 | -76 => {
-                // _kernelrpc_mach_port_allocate_trap / _kernelrpc_mach_port_construct_trap
-                let out_ptr = if num == -76 { self.cpu.st.x[3] } else { self.cpu.st.x[2] };
-                let port = self.next_mach_port;
-                self.next_mach_port += 4;
+            -16 | -24 | -76 => {
+                // _kernelrpc_mach_port_allocate_trap (-16: out in x2)
+                // _kernelrpc_mach_port_construct_trap (-24/-76: options in x1, context in x2, out in x3)
+                // MACH_PORT_RIGHT_PORT_SET == 3 in <mach/port.h>.
+                let right = self.cpu.st.x[1] as u32;
+                let out_ptr = if num == -16 { self.cpu.st.x[2] } else { self.cpu.st.x[3] };
+                let port = if num == -16 && right == 3 {
+                    self.mach.alloc_port_set()
+                } else {
+                    let p = self.mach.alloc_port();
+                    if num == -24 || num == -76 {
+                        let ctx = self.cpu.st.x[2];
+                        self.mach.set_port_context(p, ctx);
+                    }
+                    p
+                };
                 if out_ptr != 0 {
                     let _ = self.cpu.mem.write32(out_ptr, port);
                 }
                 self.cpu.st.x[0] = 0;
                 self.record_syscall(pc, num, "mach_port_alloc", port as i64);
             }
-            -26 => {
-                // mach_reply_port
-                let port = self.next_mach_port;
-                self.next_mach_port += 4;
+            -18 => {
+                // _kernelrpc_mach_port_deallocate_trap(target, name)
+                self.cpu.st.x[0] = 0;
+                self.record_syscall(pc, num, "mach_port_deallocate", self.cpu.st.x[1] as i64);
+            }
+            -20 => {
+                // _kernelrpc_mach_port_move_member_trap(task, member, after)
+                self.mach.move_member(self.cpu.st.x[1] as u32, self.cpu.st.x[2] as u32);
+                self.cpu.st.x[0] = 0;
+                self.record_syscall(pc, num, "mach_port_move_member", 0);
+            }
+            -22 => {
+                // _kernelrpc_mach_port_insert_member_trap(task, name, pset)
+                self.mach.insert_member(self.cpu.st.x[1] as u32, self.cpu.st.x[2] as u32);
+                self.cpu.st.x[0] = 0;
+                self.record_syscall(pc, num, "mach_port_insert_member", 0);
+            }
+            -23 => {
+                // _kernelrpc_mach_port_extract_member_trap(task, name, pset)
+                self.mach.extract_member(self.cpu.st.x[1] as u32, self.cpu.st.x[2] as u32);
+                self.cpu.st.x[0] = 0;
+                self.record_syscall(pc, num, "mach_port_extract_member", 0);
+            }
+            -26 | -50 => {
+                // mach_reply_port (-26) / thread_get_special_reply_port (-50)
+                let port = self.mach.alloc_port();
                 self.cpu.st.x[0] = port as u64;
                 self.record_syscall(pc, num, "mach_reply_port", port as i64);
             }
             -27 => {
                 // thread_self_trap
-                self.cpu.st.x[0] = THREAD_PORT as u64;
-                self.record_syscall(pc, num, "thread_self_trap", THREAD_PORT as i64);
+                let p = self.scheduler.current_port();
+                self.cpu.st.x[0] = p as u64;
+                self.record_syscall(pc, num, "thread_self_trap", p as i64);
             }
             -28 => {
                 // task_self_trap
@@ -1426,8 +2326,89 @@ impl Process64 {
                 let send_size = self.cpu.st.x[2] as usize;
                 let rcv_size = self.cpu.st.x[3] as usize;
                 let rcv_name = self.cpu.st.x[4] as u32;
-                let kr = self.handle_mach_msg(pc, msg_addr, option, send_size, rcv_size, rcv_name);
-                self.cpu.st.x[0] = kr as u64;
+                let timeout_ms = self.cpu.st.x[5] as u32;
+
+                let mut cursor = self.mmap_cursor;
+                let mut alloc_fn = |mem: &mut Memory, size: u64| -> Option<u64> {
+                    let aligned = ((size.max(1) as usize) + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
+                    let mut base = (cursor + (PAGE_SIZE as u64 - 1)) & !((PAGE_SIZE as u64) - 1);
+                    while base < MMAP_LIMIT && mem.is_mapped(base) {
+                        base += PAGE_SIZE as u64;
+                    }
+                    if base + (aligned as u64) >= MMAP_LIMIT {
+                        return None;
+                    }
+                    cursor = base + aligned as u64 + PAGE_SIZE as u64;
+                    mem.map_anon(base, aligned as u64, PROT_R | PROT_W).ok()?;
+                    Some(base)
+                };
+
+                let (trace_id, trace_remote, outcome) = self.mach.handle_mach_msg(
+                    msg_addr,
+                    option,
+                    send_size,
+                    rcv_size,
+                    rcv_name,
+                    timeout_ms,
+                    &self.persona,
+                    &mut self.cpu.mem,
+                    &mut alloc_fn,
+                );
+                self.mmap_cursor = cursor;
+                if trace_id != 0 {
+                    self.record_syscall(pc, trace_id as i64, "mach_msg", trace_remote as i64);
+                }
+                match outcome {
+                    MachMsgOutcome::Done(kr) => {
+                        self.cpu.st.x[0] = kr as u64;
+                    }
+                    MachMsgOutcome::NeedWait { port_or_set, deadline } => {
+                        let cur = self.scheduler.current;
+                        self.scheduler.threads[cur].wait = ThreadWait::MachReceive {
+                            port_or_set,
+                            msg_addr,
+                            rcv_size,
+                            option,
+                            deadline,
+                        };
+                    }
+                }
+            }
+            -33 | -34 => {
+                // semaphore_signal_trap / semaphore_signal_all_trap
+                let port = self.cpu.st.x[0] as u32;
+                *self.scheduler.semaphores.entry(port).or_insert(0) += 1;
+                self.scheduler.wake_semaphore(port, num == -34);
+                self.cpu.st.x[0] = 0;
+                self.record_syscall(pc, num, "semaphore_signal", port as i64);
+            }
+            -36 | -38 => {
+                // semaphore_wait_trap / semaphore_timedwait_trap
+                let port = self.cpu.st.x[0] as u32;
+                let cnt = self.scheduler.semaphores.entry(port).or_insert(0);
+                if *cnt > 0 {
+                    *cnt -= 1;
+                    self.cpu.st.x[0] = 0;
+                    self.record_syscall(pc, num, "semaphore_wait", port as i64);
+                } else {
+                    let deadline = if num == -38 {
+                        let sec = self.cpu.st.x[1];
+                        let nsec = self.cpu.st.x[2];
+                        let ms = sec.saturating_mul(1000) + nsec / 1_000_000;
+                        Some(Instant::now() + Duration::from_millis(ms.min(5000)))
+                    } else {
+                        None
+                    };
+                    let cur = self.scheduler.current;
+                    self.scheduler.threads[cur].wait = ThreadWait::Semaphore { port, deadline };
+                    self.record_syscall(pc, num, "semaphore_wait(block)", port as i64);
+                }
+            }
+            -59 | -60 | -61 => {
+                // swtch_pri / swtch / thread_switch -> set caller return value BEFORE switching!
+                self.cpu.st.x[0] = 0;
+                self.record_syscall(pc, num, "thread_switch", 0);
+                let _ = self.switch_to_next_runnable();
             }
             -89 => {
                 // mach_timebase_info_trap(info_ptr)
@@ -1437,217 +2418,39 @@ impl Process64 {
                 self.cpu.st.x[0] = 0;
                 self.record_syscall(pc, num, "mach_timebase_info", 0);
             }
+            -91 => {
+                // mk_timer_create_trap
+                let port = self.mach.mk_timer_create();
+                self.cpu.st.x[0] = port as u64;
+                self.record_syscall(pc, num, "mk_timer_create", port as i64);
+            }
+            -92 => {
+                // mk_timer_destroy_trap
+                self.mach.mk_timer_destroy(self.cpu.st.x[0] as u32);
+                self.cpu.st.x[0] = 0;
+                self.record_syscall(pc, num, "mk_timer_destroy", 0);
+            }
+            -93 => {
+                // mk_timer_arm_trap(name, expire_time)
+                let port = self.cpu.st.x[0] as u32;
+                let expire = self.cpu.st.x[1];
+                let now_ns = self.cpu.counter_ticks();
+                let delta_ns = expire.saturating_sub(now_ns).min(5_000_000_000);
+                self.mach.mk_timer_arm(port, delta_ns);
+                self.cpu.st.x[0] = 0;
+                self.record_syscall(pc, num, "mk_timer_arm", port as i64);
+            }
+            -94 => {
+                // mk_timer_cancel_trap
+                self.mach.mk_timer_cancel(self.cpu.st.x[0] as u32);
+                self.cpu.st.x[0] = 0;
+                self.record_syscall(pc, num, "mk_timer_cancel", 0);
+            }
             _ => {
                 self.cpu.st.x[0] = 0;
                 self.record_syscall(pc, num, "mach_trap", 0);
             }
         }
-    }
-
-    fn handle_mach_msg(
-        &mut self,
-        pc: u64,
-        msg_addr: u64,
-        option: u32,
-        send_size: usize,
-        rcv_size: usize,
-        rcv_name: u32,
-    ) -> u32 {
-        const MACH_SEND_MSG: u32 = 1;
-        const MACH_RCV_MSG: u32 = 2;
-        const NDR: [u8; 8] = [0, 0, 0, 0, 1, 0, 0, 0];
-
-        if (option & MACH_SEND_MSG) != 0 && send_size >= 24 {
-            let mut req = vec![0u8; send_size.min(65536)];
-            if self.cpu.mem.read_bytes(msg_addr, &mut req).is_err() {
-                return 0x1000_0002; // MACH_SEND_INVALID_DATA
-            }
-            let remote = u32::from_le_bytes(req[8..12].try_into().unwrap());
-            let local = u32::from_le_bytes(req[12..16].try_into().unwrap());
-            let msgh_id = i32::from_le_bytes(req[20..24].try_into().unwrap());
-            self.record_syscall(pc, msgh_id as i64, "mach_msg", remote as i64);
-
-            let reply = match (remote, msgh_id) {
-                (HOST_PORT, 200) => {
-                    // host_info(host, flavor, out, count)
-                    let flavor = if req.len() >= 36 { u32::from_le_bytes(req[32..36].try_into().unwrap()) } else { 1 };
-                    let mut rep = vec![0u8; 36 + 64];
-                    rep[0..4].copy_from_slice(&0x12u32.to_le_bytes());
-                    rep[8..12].copy_from_slice(&local.to_le_bytes());
-                    rep[20..24].copy_from_slice(&300i32.to_le_bytes());
-                    rep[24..32].copy_from_slice(&NDR);
-                    if flavor == 1 {
-                        // HOST_BASIC_INFO (12 u32 words)
-                        let words: [u32; 12] = [
-                            self.persona.ncpu,
-                            self.persona.ncpu,
-                            self.persona.memsize.min(u32::MAX as u64) as u32,
-                            self.persona.cputype,
-                            self.persona.cpusubtype,
-                            self.persona.ncpu,
-                            self.persona.ncpu,
-                            self.persona.memsize as u32,
-                            (self.persona.memsize >> 32) as u32,
-                            self.persona.ncpu,
-                            self.persona.ncpu,
-                            self.persona.ncpu,
-                        ];
-                        rep[36..40].copy_from_slice(&12u32.to_le_bytes());
-                        for (i, w) in words.iter().enumerate() {
-                            rep[40 + i * 4..44 + i * 4].copy_from_slice(&w.to_le_bytes());
-                        }
-                        rep.truncate(40 + 48);
-                    } else {
-                        rep[36..40].copy_from_slice(&0u32.to_le_bytes());
-                        rep.truncate(40);
-                    }
-                    let sz = rep.len() as u32;
-                    rep[4..8].copy_from_slice(&sz.to_le_bytes());
-                    Some(rep)
-                }
-                (HOST_PORT, 202) => {
-                    // host_page_size -> 16384
-                    let mut rep = vec![0u8; 40];
-                    rep[0..4].copy_from_slice(&0x12u32.to_le_bytes());
-                    rep[4..8].copy_from_slice(&40u32.to_le_bytes());
-                    rep[8..12].copy_from_slice(&local.to_le_bytes());
-                    rep[20..24].copy_from_slice(&302i32.to_le_bytes());
-                    rep[24..32].copy_from_slice(&NDR);
-                    rep[36..40].copy_from_slice(&16384u32.to_le_bytes());
-                    Some(rep)
-                }
-                (HOST_PORT, 205) | (HOST_PORT, 206) => {
-                    // host_get_io_master (205) / host_get_clock_service (206) -> complex reply with port
-                    let port = if msgh_id == 205 { IO_MASTER_PORT } else { SYSTEM_CLOCK_PORT };
-                    let mut rep = vec![0u8; 40];
-                    rep[0..4].copy_from_slice(&0x8000_0012u32.to_le_bytes());
-                    rep[4..8].copy_from_slice(&40u32.to_le_bytes());
-                    rep[8..12].copy_from_slice(&local.to_le_bytes());
-                    rep[20..24].copy_from_slice(&(msgh_id + 100).to_le_bytes());
-                    rep[24..28].copy_from_slice(&1u32.to_le_bytes()); // descriptor_count = 1
-                    rep[28..32].copy_from_slice(&port.to_le_bytes());
-                    rep[38] = 17; // MACH_MSG_TYPE_PORT_SEND
-                    rep[39] = 0;  // MACH_MSG_PORT_DESCRIPTOR
-                    Some(rep)
-                }
-                (HOST_PORT, 222) => {
-                    // host_create_mach_voucher -> return fresh dummy voucher port
-                    let vport = self.next_mach_port;
-                    self.next_mach_port += 4;
-                    let mut rep = vec![0u8; 40];
-                    rep[0..4].copy_from_slice(&0x8000_0012u32.to_le_bytes());
-                    rep[4..8].copy_from_slice(&40u32.to_le_bytes());
-                    rep[8..12].copy_from_slice(&local.to_le_bytes());
-                    rep[20..24].copy_from_slice(&322i32.to_le_bytes());
-                    rep[24..28].copy_from_slice(&1u32.to_le_bytes());
-                    rep[28..32].copy_from_slice(&vport.to_le_bytes());
-                    rep[38] = 17;
-                    rep[39] = 0;
-                    Some(rep)
-                }
-                (SYSTEM_CLOCK_PORT, 1000) => {
-                    // clock_get_time(clock, &cur_time { u32 tv_sec, i32 tv_nsec })
-                    let dur = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
-                    let mut rep = vec![0u8; 44];
-                    rep[0..4].copy_from_slice(&0x12u32.to_le_bytes());
-                    rep[4..8].copy_from_slice(&44u32.to_le_bytes());
-                    rep[8..12].copy_from_slice(&local.to_le_bytes());
-                    rep[20..24].copy_from_slice(&1100i32.to_le_bytes());
-                    rep[24..32].copy_from_slice(&NDR);
-                    rep[36..40].copy_from_slice(&(dur.as_secs() as u32).to_le_bytes());
-                    rep[40..44].copy_from_slice(&dur.subsec_nanos().to_le_bytes());
-                    Some(rep)
-                }
-                (HOST_PORT, 219) => {
-                    // host_statistics64(host, flavor=4 HOST_VM_INFO64, out, count)
-                    let count = 38u32; // HOST_VM_INFO64_COUNT = 38 u32s (152 bytes)
-                    let mut rep = vec![0u8; 40 + (count as usize) * 4];
-                    rep[0..4].copy_from_slice(&0x12u32.to_le_bytes());
-                    let sz = rep.len() as u32;
-                    rep[4..8].copy_from_slice(&sz.to_le_bytes());
-                    rep[8..12].copy_from_slice(&local.to_le_bytes());
-                    rep[20..24].copy_from_slice(&319i32.to_le_bytes());
-                    rep[24..32].copy_from_slice(&NDR);
-                    rep[36..40].copy_from_slice(&count.to_le_bytes());
-                    // Populate realistic iPhone 8 2 GiB (131072 x 16K pages) VM stats
-                    let vm = &mut rep[40..];
-                    vm[0..4].copy_from_slice(&65536u32.to_le_bytes()); // free_count
-                    vm[4..8].copy_from_slice(&32768u32.to_le_bytes()); // active_count
-                    vm[8..12].copy_from_slice(&16384u32.to_le_bytes()); // inactive_count
-                    vm[12..16].copy_from_slice(&16384u32.to_le_bytes()); // wire_count
-                    Some(rep)
-                }
-                (TASK_PORT, 3418) => {
-                    // semaphore_create(task, &semaphore, policy, value) -> complex reply with semaphore port
-                    let sport = self.next_mach_port;
-                    self.next_mach_port += 4;
-                    let mut rep = vec![0u8; 40];
-                    rep[0..4].copy_from_slice(&0x8000_0012u32.to_le_bytes());
-                    rep[4..8].copy_from_slice(&40u32.to_le_bytes());
-                    rep[8..12].copy_from_slice(&local.to_le_bytes());
-                    rep[20..24].copy_from_slice(&3518i32.to_le_bytes());
-                    rep[24..28].copy_from_slice(&1u32.to_le_bytes());
-                    rep[28..32].copy_from_slice(&sport.to_le_bytes());
-                    rep[38] = 17; // MACH_MSG_TYPE_PORT_SEND
-                    rep[39] = 0;  // MACH_MSG_PORT_DESCRIPTOR
-                    Some(rep)
-                }
-                (TASK_PORT, 3409) => {
-                    // task_get_special_port(task, which_port)
-                    let which = if req.len() >= 36 { u32::from_le_bytes(req[32..36].try_into().unwrap()) } else { 4 };
-                    let port = match which {
-                        1 => HOST_PORT,
-                        4 => BOOTSTRAP_PORT,
-                        _ => 0,
-                    };
-                    let mut rep = vec![0u8; 40];
-                    rep[0..4].copy_from_slice(&0x8000_0012u32.to_le_bytes());
-                    rep[4..8].copy_from_slice(&40u32.to_le_bytes());
-                    rep[8..12].copy_from_slice(&local.to_le_bytes());
-                    rep[20..24].copy_from_slice(&3509i32.to_le_bytes());
-                    rep[24..28].copy_from_slice(&1u32.to_le_bytes());
-                    rep[28..32].copy_from_slice(&port.to_le_bytes());
-                    rep[38] = 17;
-                    rep[39] = 0;
-                    Some(rep)
-                }
-                _ => {
-                    // Generic MIG success reply (kern_return_t = 0) when a reply port is provided
-                    if local != 0 {
-                        let mut rep = vec![0u8; 36];
-                        rep[0..4].copy_from_slice(&0x12u32.to_le_bytes());
-                        rep[4..8].copy_from_slice(&36u32.to_le_bytes());
-                        rep[8..12].copy_from_slice(&local.to_le_bytes());
-                        rep[20..24].copy_from_slice(&(msgh_id.wrapping_add(100)).to_le_bytes());
-                        rep[24..32].copy_from_slice(&NDR);
-                        Some(rep)
-                    } else {
-                        None
-                    }
-                }
-            };
-            if let Some(rep) = reply {
-                if local != 0 {
-                    self.mach_queues.entry(local).or_default().push_back(rep);
-                }
-            }
-        }
-
-        if (option & MACH_RCV_MSG) != 0 {
-            if let Some(mut msg) = self.mach_queues.get_mut(&rcv_name).and_then(|q| q.pop_front()) {
-                // Append minimal 8-byte trailer if room permits
-                if msg.len() + 8 <= rcv_size {
-                    msg.extend_from_slice(&[0u8; 8]);
-                }
-                if msg.len() <= rcv_size {
-                    let _ = self.cpu.mem.write_bytes(msg_addr, &msg);
-                    return 0;
-                }
-                return 0x1000_4004; // MACH_RCV_TOO_LARGE
-            }
-            return 0x1000_4003; // MACH_RCV_TIMED_OUT
-        }
-        0
     }
 
     /// Hypercall channel (`SVC #0x90`) for native `arm64-apple-ios11.0` guest UI framebuffer, input, clock, and dyld probe.

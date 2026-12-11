@@ -244,6 +244,7 @@ pub struct Cpu {
     pub executed: u64,
     pub breaks: HashSet<u64>,
     pub(crate) excl_granule: Option<u64>,
+    pub(crate) wall_clock_origin: Option<std::time::Instant>,
     jit: Jit,
 }
 
@@ -261,7 +262,24 @@ impl Cpu {
             executed: 0,
             breaks: HashSet::new(),
             excl_granule: None,
+            wall_clock_origin: None,
             jit: Jit::new(),
+        }
+    }
+
+    /// Switches `CNTPCT_EL0`/`CNTVCT_EL0` to a real monotonic nanosecond wall-clock counter
+    /// matching `mach_timebase_info = {1, 1}`, so sleeping threads see time advance properly.
+    pub fn enable_wall_clock_counter(&mut self) {
+        if self.wall_clock_origin.is_none() {
+            self.wall_clock_origin = Some(std::time::Instant::now());
+        }
+    }
+
+    #[inline]
+    pub fn counter_ticks(&self) -> u64 {
+        match self.wall_clock_origin {
+            Some(origin) => 1_000_000_000u64.wrapping_add(origin.elapsed().as_nanos() as u64),
+            None => self.executed,
         }
     }
 

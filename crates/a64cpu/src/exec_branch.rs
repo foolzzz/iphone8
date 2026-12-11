@@ -181,9 +181,15 @@ fn exec_system(cpu: &mut Cpu, word: u32) -> ExecOutcome {
             (3, 3, 0, 0, 7) => 0x4u64,                    // DCZID_EL0 (64-byte DC ZVA)
             (3, 3, 13, 0, 2) => cpu.st.tpidr_el0,         // TPIDR_EL0
             (3, 3, 13, 0, 3) => cpu.st.tpidrro_el0,       // TPIDRRO_EL0
-            (3, 3, 14, 0, 0) => 24_000_000u64,            // CNTFRQ_EL0 (24 MHz)
-            (3, 3, 14, 0, 1) => cpu.executed,             // CNTPCT_EL0
-            (3, 3, 14, 0, 2) => cpu.executed,             // CNTVCT_EL0
+            (3, 3, 14, 0, 0) => {
+                if cpu.wall_clock_origin.is_some() {
+                    1_000_000_000u64
+                } else {
+                    24_000_000u64
+                }
+            } // CNTFRQ_EL0
+            (3, 3, 14, 0, 1) => cpu.counter_ticks(),       // CNTPCT_EL0
+            (3, 3, 14, 0, 2) => cpu.counter_ticks(),       // CNTVCT_EL0
             _ => 0,                                       // Fallback 0 for unknown readable user sysregs
         };
         cpu.st.write_x(rt, val);
