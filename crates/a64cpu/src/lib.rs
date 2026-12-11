@@ -5,6 +5,7 @@ mod exec_dp;
 mod exec_fp;
 mod exec_ldst;
 mod exec_simd;
+pub mod jit;
 pub mod mem;
 
 pub use cpu::{Cpu, State, Stop};

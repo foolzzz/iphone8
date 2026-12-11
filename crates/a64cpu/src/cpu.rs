@@ -5,6 +5,7 @@ use crate::exec_dp;
 use crate::exec_fp;
 use crate::exec_ldst;
 use crate::exec_simd;
+use crate::jit::Jit;
 use crate::mem::{Fault, Memory};
 
 #[repr(C)]
@@ -243,6 +244,7 @@ pub struct Cpu {
     pub executed: u64,
     pub breaks: HashSet<u64>,
     pub(crate) excl_granule: Option<u64>,
+    jit: Jit,
 }
 
 impl Default for Cpu {
@@ -259,7 +261,28 @@ impl Cpu {
             executed: 0,
             breaks: HashSet::new(),
             excl_granule: None,
+            jit: Jit::new(),
         }
+    }
+
+    pub fn set_jit_enabled(&mut self, enabled: bool) {
+        self.jit.set_enabled(enabled);
+    }
+
+    pub fn set_jit_hot_threshold(&mut self, threshold: u32) {
+        self.jit.set_hot_threshold(threshold);
+    }
+
+    pub fn jit_enabled(&self) -> bool {
+        self.jit.is_enabled()
+    }
+
+    pub fn jit_compiled_blocks(&self) -> usize {
+        self.jit.compiled_blocks()
+    }
+
+    pub fn jit_retired_instructions(&self) -> u64 {
+        self.jit.retired_instructions()
     }
 
     #[inline]
@@ -328,16 +351,34 @@ impl Cpu {
     }
 
     pub fn run(&mut self, budget: u64, until: u64) -> Stop {
-        for _ in 0..budget {
-            if until != 0 && self.st.pc == until {
+        let mut ran = 0u64;
+        while ran < budget {
+            let pc = self.st.pc;
+            if until != 0 && pc == until {
                 return Stop::Until;
             }
-            if !self.breaks.is_empty() && self.breaks.contains(&self.st.pc) {
-                return Stop::Break(self.st.pc);
+            if !self.breaks.is_empty() && self.breaks.contains(&pc) {
+                return Stop::Break(pc);
+            }
+            if self.jit.is_enabled() {
+                let remaining = budget - ran;
+                let retired = self.jit.try_run(
+                    &mut self.st,
+                    &mut self.mem,
+                    &self.breaks,
+                    until,
+                    remaining,
+                );
+                if retired > 0 {
+                    self.executed += retired;
+                    ran += retired;
+                    continue;
+                }
             }
             if let Some(stop) = self.exec_one() {
                 return stop;
             }
+            ran += 1;
         }
         if until != 0 && self.st.pc == until {
             return Stop::Until;

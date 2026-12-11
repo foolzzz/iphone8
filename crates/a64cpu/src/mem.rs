@@ -176,11 +176,15 @@ impl Memory {
         if start >= end {
             return;
         }
+        let mut touched_exec = false;
         let mut new_vmas = Vec::with_capacity(self.vmas.len() + 1);
         for vma in self.vmas.drain(..) {
             if vma.end <= start || vma.start >= end {
                 new_vmas.push(vma);
             } else {
+                if (vma.prot & PROT_X) != 0 {
+                    touched_exec = true;
+                }
                 if vma.start < start {
                     new_vmas.push(Vma {
                         start: vma.start,
@@ -225,7 +229,9 @@ impl Memory {
             });
         }
         self.invalidate_tlb();
-        self.bump_code_epoch();
+        if touched_exec {
+            self.bump_code_epoch();
+        }
     }
 
     fn insert_vma(&mut self, vma: Vma) {
@@ -324,11 +330,15 @@ impl Memory {
             return false;
         }
 
+        let mut touched_exec = (prot & PROT_X) != 0;
         let mut new_vmas = Vec::with_capacity(self.vmas.len() + 2);
         for vma in self.vmas.drain(..) {
             if vma.end <= start || vma.start >= end {
                 new_vmas.push(vma);
             } else {
+                if (vma.prot & PROT_X) != 0 {
+                    touched_exec = true;
+                }
                 if vma.start < start {
                     new_vmas.push(Vma {
                         start: vma.start,
@@ -357,7 +367,9 @@ impl Memory {
         }
         self.vmas = new_vmas;
         self.invalidate_tlb();
-        self.bump_code_epoch();
+        if touched_exec {
+            self.bump_code_epoch();
+        }
         true
     }
 
