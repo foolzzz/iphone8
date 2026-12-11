@@ -1,0 +1,10 @@
+[package]
+name = "ipsw64"
+version = "0.1.0"
+edition = "2021"
+description = "iPhone 8 (iOS 11.4.1 / 15G77) IPSW metadata and APFS RootFS installer"
+license = "Apache-2.0"
+
+[dependencies]
+plist = { version = "1", default-features = false }
+zip = { version = "2", default-features = false, features = ["deflate"] }

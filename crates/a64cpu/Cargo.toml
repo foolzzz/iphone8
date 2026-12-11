@@ -1,0 +1,8 @@
+[package]
+name = "a64cpu"
+version = "0.1.0"
+edition = "2021"
+description = "AArch64 (ARMv8.2-A / Apple A11) user-mode interpreter and 16 KiB sparse page table"
+license = "Apache-2.0"
+
+[dependencies]

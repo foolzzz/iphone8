@@ -1,0 +1,14 @@
+[package]
+name = "darwin64"
+version = "0.1.0"
+edition = "2021"
+description = "iPhone 8 (iPhone10,1 / D20AP / A11) Darwin 64-bit userland compatibility runtime"
+license = "Apache-2.0"
+
+[lib]
+crate-type = ["rlib", "staticlib"]
+
+[dependencies]
+a64cpu = { path = "../a64cpu" }
+libc = "0.2"
+plist = { version = "1", default-features = false }
