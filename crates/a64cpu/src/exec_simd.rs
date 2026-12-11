@@ -1453,6 +1453,81 @@ fn exec_simd_scalar(cpu: &mut Cpu, word: u32) -> ExecOutcome {
     if bits(word, 21, 17) == 0b10000 && bits(word, 11, 10) == 0b10 {
         let opcode = bits(word, 16, 12);
         let vn = cpu.st.v[rn];
+        // Scalar FP conversions & comparisons (sz = bit 22: 0=f32, 1=f64)
+        let is_f64 = (size & 1) != 0;
+        let bit23 = (size >> 1) & 1;
+        match (u, bit23, opcode) {
+            // SCVTF (u=0) / UCVTF (u=1), bit23=0, opcode=11101
+            (_, 0, 0b11101) => {
+                if is_f64 {
+                    let v = if u == 0 { (vn as u64 as i64) as f64 } else { (vn as u64) as f64 };
+                    cpu.st.write_d(rd, v);
+                } else {
+                    let v = if u == 0 { (vn as u32 as i32) as f32 } else { (vn as u32) as f32 };
+                    cpu.st.write_s(rd, v);
+                }
+                return ExecOutcome::Next;
+            }
+            // FCVTNS/NU (u=0/1, bit23=0, op=11010), FCVTMS/MU (bit23=0, op=11011),
+            // FCVTPS/PU (bit23=1, op=11010), FCVTZS/ZU (bit23=1, op=11011), FCVTAS/AU (bit23=0, op=11100)
+            (_, 0, 0b11010) | (_, 0, 0b11011) | (_, 1, 0b11010) | (_, 1, 0b11011) | (_, 0, 0b11100) => {
+                let rmode = match (bit23, opcode) {
+                    (0, 0b11010) => 0u32, // N (ties to even)
+                    (1, 0b11010) => 1u32, // P (+inf)
+                    (0, 0b11011) => 2u32, // M (-inf)
+                    (1, 0b11011) => 3u32, // Z (toward zero)
+                    (0, 0b11100) => 4u32, // A (ties away)
+                    _ => unreachable!(),
+                };
+                let unsigned = u == 1;
+                if is_f64 {
+                    let r = f64_to_int(f64::from_bits(vn as u64), unsigned, true, rmode);
+                    cpu.st.v[rd] = r as u128;
+                } else {
+                    let r = f32_to_int(f32::from_bits(vn as u32), unsigned, false, rmode);
+                    cpu.st.v[rd] = (r as u32) as u128;
+                }
+                return ExecOutcome::Next;
+            }
+            // Scalar FP zero comparisons (bit23=1): FCMGT(0,01100), FCMEQ(0,01101), FCMLT(0,01110), FCMGE(1,01100), FCMLE(1,01101)
+            (0, 1, 0b01100) | (0, 1, 0b01101) | (0, 1, 0b01110) | (1, 1, 0b01100) | (1, 1, 0b01101) => {
+                let cond = if is_f64 {
+                    let v = f64::from_bits(vn as u64);
+                    match (u, opcode) {
+                        (0, 0b01100) => v > 0.0,
+                        (0, 0b01101) => v == 0.0,
+                        (0, 0b01110) => v < 0.0,
+                        (1, 0b01100) => v >= 0.0,
+                        (1, 0b01101) => v <= 0.0,
+                        _ => false,
+                    }
+                } else {
+                    let v = f32::from_bits(vn as u32);
+                    match (u, opcode) {
+                        (0, 0b01100) => v > 0.0,
+                        (0, 0b01101) => v == 0.0,
+                        (0, 0b01110) => v < 0.0,
+                        (1, 0b01100) => v >= 0.0,
+                        (1, 0b01101) => v <= 0.0,
+                        _ => false,
+                    }
+                };
+                cpu.st.v[rd] = if cond { if is_f64 { u64::MAX as u128 } else { u32::MAX as u128 } } else { 0 };
+                return ExecOutcome::Next;
+            }
+            // FRECPE (u=0, bit23=1, op=11101) / FRSQRTE (u=1, bit23=1, op=11101)
+            (0, 1, 0b11101) => {
+                if is_f64 { cpu.st.write_d(rd, 1.0 / f64::from_bits(vn as u64)); }
+                else { cpu.st.write_s(rd, 1.0 / f32::from_bits(vn as u32)); }
+                return ExecOutcome::Next;
+            }
+            (1, 1, 0b11101) => {
+                if is_f64 { cpu.st.write_d(rd, 1.0 / f64::from_bits(vn as u64).sqrt()); }
+                else { cpu.st.write_s(rd, 1.0 / f32::from_bits(vn as u32).sqrt()); }
+                return ExecOutcome::Next;
+            }
+            _ => {}
+        }
         if size == 3 {
             let s = vn as u64 as i64;
             let res = match (u, opcode) {

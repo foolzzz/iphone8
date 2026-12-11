@@ -97,11 +97,17 @@ impl Iphone8Persona {
             | "hw.optional.armv8_crc32" => Some(SysctlValue::U32(1)),
             "hw.optional.arm.FEAT_PAuth" => Some(SysctlValue::U32(0)), // A11 has no PAC
             "kern.secure_kernel" | "kern.bootargs" => Some(SysctlValue::String(String::new())),
+            "kern.osvariant_status" => Some(SysctlValue::U64(0)),
+            "kern.usrstack64" => Some(SysctlValue::U64(0x0000_0001_6fe0_0000)),
             "kern.maxvnodes" => Some(SysctlValue::U32(20480)),
             "kern.maxproc" => Some(SysctlValue::U32(1000)),
-            "kern.maxfiles" => Some(SysctlValue::U32(12288)),
+            "kern.maxfiles" | "kern.maxfilesperproc" => Some(SysctlValue::U32(12288)),
             "kern.argmax" => Some(SysctlValue::U32(262144)),
             "kern.ngroups" => Some(SysctlValue::U32(16)),
+            "kern.safeboot" | "kern.singleuser" | "kern.development" => Some(SysctlValue::U32(0)),
+            "vm.page_free_count" => Some(SysctlValue::U32(65536)),
+            "hw.busfrequency" => Some(SysctlValue::U32(100_000_000)),
+            "hw.cpufrequency" => Some(SysctlValue::U32(2_390_000_000)),
             _ => None,
         }
     }
@@ -114,7 +120,29 @@ impl Iphone8Persona {
             [1, 4] => self.sysctl_by_name("kern.version"),
             [1, 8] => self.sysctl_by_name("kern.argmax"),
             [1, 10] => self.sysctl_by_name("kern.hostname"),
+            [1, 21] => {
+                // kern.boottime (struct timeval: i64 tv_sec, i64 tv_usec)
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs()
+                    .saturating_sub(3600);
+                let mut b = [0u8; 16];
+                b[0..8].copy_from_slice(&now.to_le_bytes());
+                Some(SysctlValue::Bytes(b.to_vec()))
+            }
             [1, 65] => self.sysctl_by_name("kern.osversion"),
+            [1, 14, 1, _pid] => {
+                // CTL_KERN, KERN_PROC, KERN_PROC_PID -> 648-byte 64-bit kinfo_proc
+                let mut kp = vec![0u8; 648];
+                kp[40..44].copy_from_slice(&100i32.to_le_bytes()); // p_pid
+                kp[243..249].copy_from_slice(b"guest\0"); // p_comm
+                Some(SysctlValue::Bytes(kp))
+            }
+            [2, 5] => {
+                // CTL_VM, VM_SWAPUSAGE (struct xsw_usage = 32 bytes)
+                Some(SysctlValue::Bytes(vec![0u8; 32]))
+            }
             [6, 1] => self.sysctl_by_name("hw.machine"),
             [6, 2] => self.sysctl_by_name("hw.model"),
             [6, 3] => self.sysctl_by_name("hw.ncpu"),
@@ -134,6 +162,7 @@ pub enum SysctlValue {
     String(String),
     U32(u32),
     U64(u64),
+    Bytes(Vec<u8>),
 }
 
 impl SysctlValue {
@@ -146,6 +175,7 @@ impl SysctlValue {
             }
             SysctlValue::U32(n) => n.to_le_bytes().to_vec(),
             SysctlValue::U64(n) => n.to_le_bytes().to_vec(),
+            SysctlValue::Bytes(b) => b.clone(),
         }
     }
 }
@@ -161,20 +191,22 @@ pub fn build_commpage(persona: &Iphone8Persona) -> Vec<u8> {
     page[0..sig.len()].copy_from_slice(sig);
     // +0x1E: commpage version (u16) = 13 (iOS 11 / Darwin 17)
     page[0x1e..0x20].copy_from_slice(&13u16.to_le_bytes());
-    // +0x20: cpu_capabilities (u32)
-    page[0x20..0x24].copy_from_slice(&0x0000_003fu32.to_le_bytes());
+    // +0x20: cpu_capabilities (u32) — note: on XNU arm64, 0x22 is ncpus, 0x24/0x25 are page shifts
+    page[0x20..0x22].copy_from_slice(&0x003fu16.to_le_bytes());
     // +0x22: ncpus (u8)
     page[0x22] = persona.ncpu as u8;
-    // +0x24: cacheline size (u16)
-    page[0x24..0x26].copy_from_slice(&(persona.cachelinesize as u16).to_le_bytes());
-    // +0x26: sched_gen (u8)
-    page[0x26] = 1;
-    // +0x34: active_cpus (u8)
+    // +0x24: _COMM_PAGE_USER_PAGE_SHIFT_32 (u8) = 14 (16 KiB)
+    page[0x24] = 14;
+    // +0x25: _COMM_PAGE_USER_PAGE_SHIFT_64 (u8) = 14 (16 KiB)
+    page[0x25] = 14;
+    // +0x26: cacheline size (u16) = 64
+    page[0x26..0x28].copy_from_slice(&(persona.cachelinesize as u16).to_le_bytes());
+    // +0x34: active_cpus (u8), +0x35: physical_cpus (u8), +0x36: logical_cpus (u8)
     page[0x34] = persona.ncpu as u8;
-    // +0x35: physical_cpus (u8)
     page[0x35] = persona.ncpu as u8;
-    // +0x36: logical_cpus (u8)
     page[0x36] = persona.ncpu as u8;
+    // +0x37: _COMM_PAGE_KERNEL_PAGE_SHIFT (u8) = 14 (16 KiB)
+    page[0x37] = 14;
     // +0x38: memory_size (u64)
     page[0x38..0x40].copy_from_slice(&persona.memsize.to_le_bytes());
     // +0x40: cpu_family (u32)
@@ -182,7 +214,12 @@ pub fn build_commpage(persona: &Iphone8Persona) -> Vec<u8> {
     // +0x50: timebase_info (numer=1, denom=1)
     page[0x50..0x54].copy_from_slice(&1u32.to_le_bytes());
     page[0x54..0x58].copy_from_slice(&1u32.to_le_bytes());
-    // +0x80: user_pageshift (u8) = 14 (16 KiB)
+    // +0x80: user_pageshift backup (u8) = 14 (16 KiB)
     page[0x80] = 14;
+    // +0x88: _COMM_PAGE_TIMEBASE_OFFSET (u64) = 0
+    // +0x90: _COMM_PAGE_USER_TIMEBASE (u8) = 1 (direct CNTPCT_EL0 fast-path)
+    // +0x91: _COMM_PAGE_CONT_HWCLOCK (u8) = 1
+    page[0x90] = 1;
+    page[0x91] = 1;
     page
 }

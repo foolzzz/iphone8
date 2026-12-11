@@ -26,6 +26,46 @@ fn main() -> ExitCode {
                 }
             }
         }
+        [cmd, fw, guest_bin, rest @ ..] if cmd == "run-stock" => {
+            let data = std::env::temp_dir().join("iphone8-cli-run-stock");
+            let host_bin = if Path::new(guest_bin).is_file() {
+                Path::new(guest_bin).to_path_buf()
+            } else {
+                Path::new(fw).join(guest_bin.trim_start_matches('/'))
+            };
+            let arg_refs: Vec<&str> = rest.iter().map(String::as_str).collect();
+            match Process64::load(&host_bin, guest_bin, &arg_refs, Some(Path::new(fw)), &data) {
+                Ok(mut p) => {
+                    let stop = p.run_slice(50_000_000);
+                    if !p.stdout.is_empty() {
+                        print!("{}", String::from_utf8_lossy(&p.stdout));
+                    }
+                    if !p.stderr.is_empty() {
+                        eprint!("{}", String::from_utf8_lossy(&p.stderr));
+                    }
+                    eprintln!(
+                        "[run-stock] bin={} executed={} pages={} pc={:#x} stop={stop:?} exit={:?} syscalls={}",
+                        guest_bin,
+                        p.cpu.executed,
+                        p.cpu.mem.resident_pages(),
+                        p.cpu.st.pc,
+                        p.exit_code,
+                        p.syscalls.len()
+                    );
+                    if p.exit_code != Some(0) {
+                        for s in p.syscalls.iter().rev().take(25).rev() {
+                            eprintln!("  {:#x}: {}({}) -> {}", s.pc, s.name, s.number, s.result);
+                        }
+                        return ExitCode::FAILURE;
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("run-stock failed: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         [cmd, bin] if cmd == "run" => {
             let data = std::env::temp_dir().join("iphone8-cli-run");
             match Process64::load(Path::new(bin), bin, &[], None, &data) {

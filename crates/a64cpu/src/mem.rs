@@ -29,12 +29,37 @@ pub struct Fault {
     pub size: u32,
 }
 
+pub const TBI_MASK: u64 = 0x00ff_ffff_ffff_ffff;
+
+pub type PageInitFn = Arc<dyn Fn(u64, &mut [u8; PAGE_SIZE]) + Send + Sync>;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct FastTlbEntry {
+    pub tag_read: u64,
+    pub tag_write: u64,
+    pub host_ptr: *mut u8,
+}
+
+impl Default for FastTlbEntry {
+    fn default() -> Self {
+        Self {
+            tag_read: INVALID_VPN,
+            tag_write: INVALID_VPN,
+            host_ptr: std::ptr::null_mut(),
+        }
+    }
+}
+
+unsafe impl Send for FastTlbEntry {}
+
 #[derive(Clone)]
 struct FileBacking {
     file: Arc<File>,
     file_va_start: u64,
     file_offset: u64,
     file_len: u64,
+    post_init: Option<PageInitFn>,
 }
 
 #[derive(Clone)]
@@ -73,6 +98,10 @@ pub struct Memory {
     free_slots: Vec<u32>,
     /// Direct-mapped 1024-entry TLB cache.
     tlb: Box<[TlbEntry; TLB_SIZE]>,
+    /// Fast direct-mapped TLB with raw host page pointers for JIT inline memory ops.
+    fast_tlb: Box<[FastTlbEntry; TLB_SIZE]>,
+    /// Monotonic epoch incremented on any code-page invalidation (unmap/protect/write-to-RX).
+    code_epoch: u64,
 }
 
 impl Default for Memory {
@@ -101,13 +130,35 @@ impl Memory {
             pages: Vec::new(),
             free_slots: Vec::new(),
             tlb: Box::new([TlbEntry::default(); TLB_SIZE]),
+            fast_tlb: Box::new([FastTlbEntry::default(); TLB_SIZE]),
+            code_epoch: 0,
         }
+    }
+
+    #[inline(always)]
+    pub fn code_epoch(&self) -> u64 {
+        self.code_epoch
+    }
+
+    #[inline(always)]
+    pub fn bump_code_epoch(&mut self) {
+        self.code_epoch = self.code_epoch.wrapping_add(1);
+    }
+
+    #[inline(always)]
+    pub fn fast_tlb_ptr(&self) -> *const FastTlbEntry {
+        self.fast_tlb.as_ptr()
     }
 
     #[inline]
     fn invalidate_tlb(&mut self) {
         for e in self.tlb.iter_mut() {
             e.vpn = INVALID_VPN;
+        }
+        for fe in self.fast_tlb.iter_mut() {
+            fe.tag_read = INVALID_VPN;
+            fe.tag_write = INVALID_VPN;
+            fe.host_ptr = std::ptr::null_mut();
         }
     }
 
@@ -174,6 +225,7 @@ impl Memory {
             });
         }
         self.invalidate_tlb();
+        self.bump_code_epoch();
     }
 
     fn insert_vma(&mut self, vma: Vma) {
@@ -205,6 +257,20 @@ impl Memory {
         file_offset: u64,
         file_len: u64,
     ) -> Result<(), String> {
+        self.map_file_cow_with_init(addr, len, prot, file, file_offset, file_len, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn map_file_cow_with_init(
+        &mut self,
+        addr: u64,
+        len: u64,
+        prot: u8,
+        file: Arc<File>,
+        file_offset: u64,
+        file_len: u64,
+        post_init: Option<PageInitFn>,
+    ) -> Result<(), String> {
         if len == 0 {
             return Ok(());
         }
@@ -219,6 +285,7 @@ impl Memory {
                 file_va_start: addr,
                 file_offset,
                 file_len,
+                post_init,
             }),
         });
         Ok(())
@@ -290,6 +357,7 @@ impl Memory {
         }
         self.vmas = new_vmas;
         self.invalidate_tlb();
+        self.bump_code_epoch();
         true
     }
 
@@ -326,6 +394,9 @@ impl Memory {
                     }
                 }
             }
+            if let Some(ref post_init) = fb.post_init {
+                post_init(page_va, &mut buf);
+            }
         }
         let slot = if let Some(s) = self.free_slots.pop() {
             self.pages[s as usize] = Some(buf);
@@ -348,23 +419,33 @@ impl Memory {
         size: u32,
         check_prot: bool,
     ) -> Result<u32, Fault> {
-        let vpn = addr >> PAGE_SHIFT;
+        // ARMv8 TCR_EL1.TBI0 = 1: ignore top byte [63:56] on data loads/stores.
+        let eff_addr = if matches!(access, Access::Exec) {
+            addr
+        } else {
+            addr & TBI_MASK
+        };
+        let vpn = eff_addr >> PAGE_SHIFT;
         let tlb_idx = (vpn as usize) & TLB_MASK;
         let entry = self.tlb[tlb_idx];
         if entry.vpn == vpn {
             if !check_prot || (entry.prot & need_prot) == need_prot {
+                if matches!(access, Access::Write) && (entry.prot & PROT_X) != 0 {
+                    self.bump_code_epoch();
+                }
                 return Ok(entry.slot);
             }
             return Err(Fault { addr, access, size });
         }
-        self.resolve_page_slow(addr, vpn, tlb_idx, need_prot, access, size, check_prot)
+        self.resolve_page_slow(addr, eff_addr, vpn, tlb_idx, need_prot, access, size, check_prot)
     }
 
     #[cold]
     #[allow(clippy::too_many_arguments)]
     fn resolve_page_slow(
         &mut self,
-        addr: u64,
+        orig_addr: u64,
+        eff_addr: u64,
         vpn: u64,
         tlb_idx: usize,
         need_prot: u8,
@@ -372,22 +453,36 @@ impl Memory {
         size: u32,
         check_prot: bool,
     ) -> Result<u32, Fault> {
-        let Some(vma_idx) = self.find_vma_index(addr) else {
-            return Err(Fault { addr, access, size });
+        let Some(vma_idx) = self.find_vma_index(eff_addr) else {
+            return Err(Fault { addr: orig_addr, access, size });
         };
         let vma_prot = self.vmas[vma_idx].prot;
         if check_prot && (vma_prot & need_prot) != need_prot {
-            return Err(Fault { addr, access, size });
+            return Err(Fault { addr: orig_addr, access, size });
         }
         let slot = if let Some(&s) = self.resident.get(&vpn) {
             s
         } else {
             self.alloc_page_for_vma(vpn, vma_idx)
         };
+        if matches!(access, Access::Write) && (vma_prot & PROT_X) != 0 {
+            self.bump_code_epoch();
+        }
+        let host_ptr = self.pages[slot as usize].as_mut().unwrap().as_mut_ptr();
         self.tlb[tlb_idx] = TlbEntry {
             vpn,
             prot: vma_prot,
             slot,
+        };
+        self.fast_tlb[tlb_idx] = FastTlbEntry {
+            tag_read: if (vma_prot & PROT_R) != 0 { vpn } else { INVALID_VPN },
+            // Never allow JIT direct writes into PROT_X pages so code_epoch stays exact.
+            tag_write: if (vma_prot & PROT_W) != 0 && (vma_prot & PROT_X) == 0 {
+                vpn
+            } else {
+                INVALID_VPN
+            },
+            host_ptr,
         };
         Ok(slot)
     }
@@ -746,5 +841,32 @@ mod tests {
         assert!(!mem.is_mapped(base));
         assert!(mem.is_mapped(base + PAGE_SIZE as u64));
         assert_eq!(mem.resident_pages(), 1);
+    }
+
+    #[test]
+    fn test_tbi0_and_page_post_init() {
+        let mut mem = Memory::new();
+        let base = 0x1_8000_0000u64;
+        mem.map_anon(base, PAGE_SIZE as u64, PROT_R | PROT_W).unwrap();
+        // Tagged data pointer (top byte 0xab) writes & reads the same untagged address.
+        let tagged = 0xab00_0000_0000_0000u64 | (base + 0x40);
+        mem.write64(tagged, 0x1122_3344_5566_7788).unwrap();
+        assert_eq!(mem.read64(base + 0x40).unwrap(), 0x1122_3344_5566_7788);
+        assert_eq!(mem.read64(tagged).unwrap(), 0x1122_3344_5566_7788);
+        // Instruction fetch must NOT ignore top byte.
+        assert!(mem.fetch32(tagged).is_err());
+
+        // File COW post-init hook runs once on first page fault.
+        let tmp = std::env::temp_dir().join("a64cpu_test_post_init.bin");
+        std::fs::write(&tmp, vec![0x01u8; PAGE_SIZE]).unwrap();
+        let f = Arc::new(File::open(&tmp).unwrap());
+        let init: PageInitFn = Arc::new(|_va, page| {
+            page[0..8].copy_from_slice(&0xcafe_babe_dead_beefu64.to_le_bytes());
+        });
+        mem.map_file_cow_with_init(0x2_0000_0000, PAGE_SIZE as u64, PROT_R | PROT_W, f, 0, PAGE_SIZE as u64, Some(init))
+            .unwrap();
+        assert_eq!(mem.read64(0x2_0000_0000).unwrap(), 0xcafe_babe_dead_beef);
+        assert_eq!(mem.read8(0x2_0000_0008).unwrap(), 0x01);
+        let _ = std::fs::remove_file(&tmp);
     }
 }

@@ -5,6 +5,7 @@ use a64cpu::mem::{PAGE_SIZE, PROT_R, PROT_W, PROT_X};
 use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -12,6 +13,14 @@ const STACK_TOP: u64 = 0x0000_0001_6fe0_0000;
 const STACK_SIZE: u64 = 4 * 1024 * 1024;
 const DYLD_SLIDE: u64 = 0x0000_0001_0400_0000;
 const MMAP_START: u64 = 0x0000_0002_0000_0000;
+const MMAP_LIMIT: u64 = 0x0000_000e_0000_0000;
+
+pub const HOST_PORT: u32 = 0x103;
+pub const TASK_PORT: u32 = 0x10b;
+pub const BOOTSTRAP_PORT: u32 = 0x113;
+pub const SYSTEM_CLOCK_PORT: u32 = 0x117;
+pub const IO_MASTER_PORT: u32 = 0x11f;
+pub const THREAD_PORT: u32 = 0x203;
 
 #[derive(Debug, Clone, Copy)]
 pub struct GuestInputEvent {
@@ -43,13 +52,14 @@ pub struct StockProbeReport {
 }
 
 enum OpenFd {
-    File(File, PathBuf),
-    Dir(PathBuf),
+    File(File, String),
+    Dir(PathBuf, String),
 }
 
 pub struct Process64 {
     pub cpu: Cpu,
     pub persona: Iphone8Persona,
+    pub guest_exec_path: String,
     pub firmware_root: Option<PathBuf>,
     pub data_root: PathBuf,
     pub shared_cache: Option<SharedCacheInfo>,
@@ -66,6 +76,7 @@ pub struct Process64 {
     next_fd: i32,
     mmap_cursor: u64,
     next_mach_port: u32,
+    mach_queues: HashMap<u32, VecDeque<Vec<u8>>>,
     inputs: VecDeque<GuestInputEvent>,
 }
 
@@ -79,6 +90,9 @@ impl Process64 {
         data_root: &Path,
     ) -> io::Result<Self> {
         let _ = fs::create_dir_all(data_root);
+        let _ = fs::create_dir_all(data_root.join("var/mobile/Library/Preferences"));
+        let _ = fs::create_dir_all(data_root.join("var/mobile/Library/Caches"));
+        let _ = fs::create_dir_all(data_root.join("tmp"));
         let persona = Iphone8Persona::from_firmware_root(firmware_root);
         let mut cpu = Cpu::new();
 
@@ -105,9 +119,14 @@ impl Process64 {
         cpu.st.tpidrro_el0 = tls_base;
         cpu.st.tpidr_el0 = tls_base;
 
-        // Parse & map main executable
+        // Parse & map main executable (slide PIE / zero-base images to 0x1_0000_0000)
         let main_img = MachO64::from_file(executable_path)?;
-        let (main_mh, main_entry) = main_img.load_into(&mut cpu.mem, 0)?;
+        let main_slide = if main_img.text_vmaddr == 0 {
+            0x0000_0001_0000_0000
+        } else {
+            0
+        };
+        let (main_mh, main_entry) = main_img.load_into(&mut cpu.mem, main_slide)?;
 
         // Optionally map dyld_shared_cache_arm64 and stock /usr/lib/dyld when requested
         let mut shared_cache = None;
@@ -153,9 +172,11 @@ impl Process64 {
         }
         let env_strs = [
             "HOME=/var/mobile",
+            "CFFIXED_USER_HOME=/var/mobile",
             "TMPDIR=/tmp",
             "PATH=/usr/bin:/bin:/usr/sbin:/sbin",
             "DYLD_SHARED_REGION=use",
+            "MallocNanoZone=0",
         ];
         let mut env_ptrs = Vec::with_capacity(env_strs.len());
         for s in env_strs {
@@ -206,6 +227,7 @@ impl Process64 {
         Ok(Self {
             cpu,
             persona,
+            guest_exec_path: guest_exec_name.to_string(),
             firmware_root: firmware_root.map(Path::to_path_buf),
             data_root: data_root.to_path_buf(),
             shared_cache,
@@ -221,7 +243,8 @@ impl Process64 {
             fds: HashMap::new(),
             next_fd: 3,
             mmap_cursor: MMAP_START,
-            next_mach_port: 0x103,
+            next_mach_port: 0x303,
+            mach_queues: HashMap::new(),
             inputs: VecDeque::new(),
         })
     }
@@ -303,13 +326,27 @@ impl Process64 {
         }
     }
 
-    fn alloc_vm(&mut self, hint: u64, size: u64, prot: u8) -> Result<u64, i32> {
+    fn alloc_vm_aligned(&mut self, hint: u64, size: u64, mask: u64, prot: u8, fixed: bool) -> Result<u64, i32> {
         let aligned = ((size.max(1) as usize) + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
-        let addr = if hint != 0 && (hint & ((PAGE_SIZE as u64) - 1)) == 0 && !self.cpu.mem.is_mapped(hint) {
+        let align_mask = mask | ((PAGE_SIZE as u64) - 1);
+        let addr = if fixed && hint != 0 {
+            hint & !((PAGE_SIZE as u64) - 1)
+        } else if hint != 0
+            && (hint & align_mask) == 0
+            && hint < MMAP_LIMIT
+            && !self.cpu.mem.is_mapped(hint)
+        {
             hint
         } else {
-            let base = self.mmap_cursor;
-            self.mmap_cursor = self.mmap_cursor.wrapping_add(aligned as u64 + PAGE_SIZE as u64);
+            let align_step = align_mask.saturating_add(1).max(PAGE_SIZE as u64);
+            let mut base = (self.mmap_cursor.saturating_add(align_mask)) & !align_mask;
+            while base < MMAP_LIMIT && self.cpu.mem.is_mapped(base) {
+                base = base.saturating_add(align_step);
+            }
+            if base.saturating_add(aligned as u64) >= MMAP_LIMIT {
+                return Err(libc::ENOMEM);
+            }
+            self.mmap_cursor = base.saturating_add(aligned as u64 + PAGE_SIZE as u64);
             base
         };
         self.cpu
@@ -319,23 +356,106 @@ impl Process64 {
         Ok(addr)
     }
 
+    fn write_stat64(buf: &mut [u8; 144], m: &fs::Metadata) {
+        buf.fill(0);
+        let dev: i32 = 1;
+        let mode: u16 = if m.is_dir() {
+            0o040755
+        } else if m.file_type().is_symlink() {
+            0o120777
+        } else {
+            0o100755
+        };
+        let nlink: u16 = m.nlink().clamp(1, u16::MAX as u64) as u16;
+        let ino: u64 = m.ino().max(1);
+        let uid: u32 = 501;
+        let gid: u32 = 501;
+        let mtime = m.mtime();
+        let size = m.len() as i64;
+        let blocks = ((m.len() + 511) / 512) as i64;
+        let blksize: i32 = 16384;
+        buf[0..4].copy_from_slice(&dev.to_le_bytes());
+        buf[4..6].copy_from_slice(&mode.to_le_bytes());
+        buf[6..8].copy_from_slice(&nlink.to_le_bytes());
+        buf[8..16].copy_from_slice(&ino.to_le_bytes());
+        buf[16..20].copy_from_slice(&uid.to_le_bytes());
+        buf[20..24].copy_from_slice(&gid.to_le_bytes());
+        buf[32..40].copy_from_slice(&mtime.to_le_bytes());
+        buf[48..56].copy_from_slice(&mtime.to_le_bytes());
+        buf[64..72].copy_from_slice(&mtime.to_le_bytes());
+        buf[96..104].copy_from_slice(&size.to_le_bytes());
+        buf[104..112].copy_from_slice(&blocks.to_le_bytes());
+        buf[112..116].copy_from_slice(&blksize.to_le_bytes());
+    }
+
+    fn build_statfs64() -> Vec<u8> {
+        // 64-bit Darwin struct statfs (2168 bytes)
+        let mut st = vec![0u8; 2168];
+        let bsize: u32 = 4096;
+        let iosize: i32 = 16384;
+        let blocks: u64 = 16 * 1024 * 1024; // 64 GiB iPhone 8 flash
+        let bfree: u64 = 8 * 1024 * 1024;   // 32 GiB free
+        let bavail: u64 = 8 * 1024 * 1024;
+        let files: u64 = 1_000_000;
+        let ffree: u64 = 800_000;
+        st[0..4].copy_from_slice(&bsize.to_le_bytes());
+        st[4..8].copy_from_slice(&iosize.to_le_bytes());
+        st[8..16].copy_from_slice(&blocks.to_le_bytes());
+        st[16..24].copy_from_slice(&bfree.to_le_bytes());
+        st[24..32].copy_from_slice(&bavail.to_le_bytes());
+        st[32..40].copy_from_slice(&files.to_le_bytes());
+        st[40..48].copy_from_slice(&ffree.to_le_bytes());
+        st[48..56].copy_from_slice(&1u64.to_le_bytes()); // f_fsid
+        st[56..60].copy_from_slice(&0u32.to_le_bytes()); // f_owner
+        st[60..64].copy_from_slice(&22u32.to_le_bytes()); // f_type (APFS)
+        st[64..68].copy_from_slice(&0x0480_1000u32.to_le_bytes()); // f_flags (MNT_LOCAL|MNT_ROOTFS)
+        st[72..77].copy_from_slice(b"apfs\0");
+        st[88..90].copy_from_slice(b"/\0");
+        st[1112..1127].copy_from_slice(b"/dev/disk0s1s1\0");
+        st
+    }
+
     fn handle_darwin_svc(&mut self) {
         let pc = self.cpu.st.pc.wrapping_sub(4);
-        let num = self.cpu.st.x[16] as i64;
+        // XNU arm64 decodes W16 (32-bit), not full X16.
+        let raw_w16 = self.cpu.st.x[16] as u32;
+        let signed_w16 = raw_w16 as i32;
 
-        // Thread fast cthread_self set (0x8000_0003 as u32 -> -2147483645 or 0x80000003)
-        if (num as u32) == 0x8000_0003 {
-            let val = self.cpu.st.x[0];
-            self.cpu.st.tpidrro_el0 = val;
-            self.cpu.st.x[0] = 0;
-            self.record_syscall(pc, num, "thread_fast_set_cthread_self", 0);
+        // Platform syscalls: 0x8000_0000..=0x8000_00ff
+        if (raw_w16 & 0xffff_ff00) == 0x8000_0000 {
+            self.cpu.st.set_carry(false);
+            let sel = if raw_w16 == 0x8000_0000 {
+                self.cpu.st.x[3]
+            } else {
+                (raw_w16 & 0xff) as u64
+            };
+            match sel {
+                2 | 3 if raw_w16 == 0x8000_0003 || sel == 2 => {
+                    // _thread_set_tsd_base(tsd_base)
+                    let val = self.cpu.st.x[0] & !7;
+                    self.cpu.st.tpidrro_el0 = val;
+                    self.cpu.st.x[0] = 0;
+                    self.record_syscall(pc, raw_w16 as i64, "thread_set_tsd_base", val as i64);
+                }
+                3 => {
+                    let val = self.cpu.st.tpidrro_el0 & !7;
+                    self.cpu.st.x[0] = val;
+                    self.record_syscall(pc, raw_w16 as i64, "thread_get_tsd_base", val as i64);
+                }
+                _ => {
+                    self.cpu.st.x[0] = 0;
+                    self.record_syscall(pc, raw_w16 as i64, "platform_syscall", 0);
+                }
+            }
             return;
         }
 
-        if num < 0 {
-            self.handle_mach_trap(pc, num);
+        if signed_w16 < 0 {
+            self.handle_mach_trap(pc, signed_w16 as i64);
             return;
         }
+
+        let num = signed_w16 as i64;
 
         // BSD syscalls
         match num {
@@ -345,8 +465,8 @@ impl Process64 {
                 self.exit_code = Some(status);
                 self.record_syscall(pc, num, "exit", status as i64);
             }
-            3 => {
-                // read(fd, buf, count)
+            3 | 396 => {
+                // read / read_nocancel(fd, buf, count)
                 let fd = self.cpu.st.x[0] as i32;
                 let buf_addr = self.cpu.st.x[1];
                 let count = (self.cpu.st.x[2] as usize).min(16 * 1024 * 1024);
@@ -371,8 +491,8 @@ impl Process64 {
                     }
                 }
             }
-            4 => {
-                // write(fd, buf, count)
+            4 | 397 => {
+                // write / write_nocancel(fd, buf, count)
                 let fd = self.cpu.st.x[0] as i32;
                 let buf_addr = self.cpu.st.x[1];
                 let count = (self.cpu.st.x[2] as usize).min(4 * 1024 * 1024);
@@ -411,8 +531,8 @@ impl Process64 {
                     },
                 }
             }
-            5 | 398 => {
-                // open / open_nocancel(path, flags, mode)
+            5 | 398 | 216 => {
+                // open / open_nocancel / open_dprotected_np(path, flags, ...)
                 let path_addr = self.cpu.st.x[0];
                 let flags = self.cpu.st.x[1] as i32;
                 let raw = match self.cpu.mem.read_cstr(path_addr, 4096) {
@@ -427,7 +547,7 @@ impl Process64 {
                 if host_path.is_dir() {
                     let fd = self.next_fd;
                     self.next_fd += 1;
-                    self.fds.insert(fd, OpenFd::Dir(host_path));
+                    self.fds.insert(fd, OpenFd::Dir(host_path, guest_path));
                     self.set_bsd_ok(fd as u64);
                     self.record_syscall(pc, num, "open(dir)", fd as i64);
                     return;
@@ -452,7 +572,7 @@ impl Process64 {
                     Ok(file) => {
                         let fd = self.next_fd;
                         self.next_fd += 1;
-                        self.fds.insert(fd, OpenFd::File(file, host_path));
+                        self.fds.insert(fd, OpenFd::File(file, guest_path));
                         self.set_bsd_ok(fd as u64);
                         self.record_syscall(pc, num, "open", fd as i64);
                     }
@@ -462,8 +582,8 @@ impl Process64 {
                     }
                 }
             }
-            6 | 399 => {
-                // close / close_nocancel
+            6 | 399 | 442 => {
+                // close / close_nocancel / guarded_close_np
                 let fd = self.cpu.st.x[0] as i32;
                 if self.fds.remove(&fd).is_some() || fd <= 2 {
                     self.set_bsd_ok(0);
@@ -471,6 +591,99 @@ impl Process64 {
                 } else {
                     self.set_bsd_err(libc::EBADF);
                     self.record_syscall(pc, num, "close", -libc::EBADF as i64);
+                }
+            }
+            33 | 466 => {
+                // access(path, mode) / faccessat(dirfd, path, mode, flags)
+                let path_addr = if num == 466 { self.cpu.st.x[1] } else { self.cpu.st.x[0] };
+                if let Ok(raw) = self.cpu.mem.read_cstr(path_addr, 4096) {
+                    let host = self.resolve_guest_path(&String::from_utf8_lossy(&raw));
+                    if host.exists() {
+                        self.set_bsd_ok(0);
+                        self.record_syscall(pc, num, "access", 0);
+                    } else {
+                        self.set_bsd_err(libc::ENOENT);
+                        self.record_syscall(pc, num, "access", -libc::ENOENT as i64);
+                    }
+                } else {
+                    self.set_bsd_err(libc::EFAULT);
+                }
+            }
+            46 | 48 | 53 => {
+                // sigaction / sigprocmask / sigaltstack
+                if num == 46 {
+                    let oact = self.cpu.st.x[2];
+                    if oact != 0 {
+                        let _ = self.cpu.mem.write_bytes(oact, &[0u8; 24]);
+                    }
+                } else if num == 48 {
+                    let oset = self.cpu.st.x[2];
+                    if oset != 0 {
+                        let _ = self.cpu.mem.write32(oset, 0);
+                    }
+                }
+                self.set_bsd_ok(0);
+                self.record_syscall(pc, num, "signal_op", 0);
+            }
+            54 => {
+                // ioctl(fd, req, arg)
+                let fd = self.cpu.st.x[0] as i32;
+                let req = self.cpu.st.x[1];
+                let arg = self.cpu.st.x[2];
+                if req == libc::TIOCGWINSZ as u64 && fd <= 2 && arg != 0 {
+                    // struct winsize { u16 row, col, xpixel, ypixel }
+                    let _ = self.cpu.mem.write16(arg, 24);
+                    let _ = self.cpu.mem.write16(arg + 2, 80);
+                    let _ = self.cpu.mem.write16(arg + 4, 0);
+                    let _ = self.cpu.mem.write16(arg + 6, 0);
+                    self.set_bsd_ok(0);
+                    self.record_syscall(pc, num, "ioctl(TIOCGWINSZ)", 0);
+                } else {
+                    self.set_bsd_err(libc::ENOTTY);
+                    self.record_syscall(pc, num, "ioctl", -libc::ENOTTY as i64);
+                }
+            }
+            58 => {
+                // readlink(path, buf, bufsiz)
+                let path_addr = self.cpu.st.x[0];
+                let buf = self.cpu.st.x[1];
+                let cap = (self.cpu.st.x[2] as usize).min(4096);
+                if let Ok(raw) = self.cpu.mem.read_cstr(path_addr, 4096) {
+                    let host = self.resolve_guest_path(&String::from_utf8_lossy(&raw));
+                    match fs::read_link(&host) {
+                        Ok(target) => {
+                            let bytes = target.to_string_lossy().into_owned().into_bytes();
+                            let n = bytes.len().min(cap);
+                            let _ = self.cpu.mem.write_bytes(buf, &bytes[..n]);
+                            self.set_bsd_ok(n as u64);
+                            self.record_syscall(pc, num, "readlink", n as i64);
+                        }
+                        Err(_) => {
+                            self.set_bsd_err(libc::EINVAL);
+                            self.record_syscall(pc, num, "readlink", -libc::EINVAL as i64);
+                        }
+                    }
+                } else {
+                    self.set_bsd_err(libc::EFAULT);
+                }
+            }
+            10 => {
+                // unlink(path) — restricted to data_root
+                if let Ok(raw) = self.cpu.mem.read_cstr(self.cpu.st.x[0], 4096) {
+                    let guest = String::from_utf8_lossy(&raw).to_string();
+                    let host = self.data_root.join(guest.trim_start_matches('/').trim_start_matches("private/"));
+                    match fs::remove_file(&host) {
+                        Ok(()) => {
+                            self.set_bsd_ok(0);
+                            self.record_syscall(pc, num, "unlink", 0);
+                        }
+                        Err(_) => {
+                            self.set_bsd_err(libc::ENOENT);
+                            self.record_syscall(pc, num, "unlink", -libc::ENOENT as i64);
+                        }
+                    }
+                } else {
+                    self.set_bsd_err(libc::EFAULT);
                 }
             }
             20 => {
@@ -507,6 +720,11 @@ impl Process64 {
                 self.set_bsd_ok(0);
                 self.record_syscall(pc, num, "mprotect", 0);
             }
+            75 => {
+                // madvise
+                self.set_bsd_ok(0);
+                self.record_syscall(pc, num, "madvise", 0);
+            }
             92 | 406 => {
                 // fcntl / fcntl_nocancel
                 let cmd = self.cpu.st.x[1] as i32;
@@ -514,7 +732,7 @@ impl Process64 {
                     let fd = self.cpu.st.x[0] as i32;
                     let out = self.cpu.st.x[2];
                     if let Some(path) = self.fds.get(&fd).map(|f| match f {
-                        OpenFd::File(_, p) | OpenFd::Dir(p) => p.to_string_lossy().to_string(),
+                        OpenFd::File(_, g) | OpenFd::Dir(_, g) => g.clone(),
                     }) {
                         let mut b = path.into_bytes();
                         b.push(0);
@@ -528,12 +746,89 @@ impl Process64 {
                 // gettimeofday(tp, tzp)
                 let tp = self.cpu.st.x[0];
                 let dur = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+                let secs = dur.as_secs();
+                let usecs = dur.subsec_micros();
                 if tp != 0 {
-                    let _ = self.cpu.mem.write64(tp, dur.as_secs());
-                    let _ = self.cpu.mem.write32(tp + 8, dur.subsec_micros());
+                    let _ = self.cpu.mem.write64(tp, secs);
+                    let _ = self.cpu.mem.write32(tp + 8, usecs);
+                    self.set_bsd_ok(0);
+                } else {
+                    self.set_bsd_ok(secs);
+                    self.cpu.st.x[1] = usecs as u64;
                 }
-                self.set_bsd_ok(0);
                 self.record_syscall(pc, num, "gettimeofday", 0);
+            }
+            121 | 412 => {
+                // writev / writev_nocancel(fd, iov, iovcnt)
+                let fd = self.cpu.st.x[0] as i32;
+                let iov_ptr = self.cpu.st.x[1];
+                let iovcnt = (self.cpu.st.x[2] as usize).min(64);
+                let mut total = 0usize;
+                for i in 0..iovcnt {
+                    let base = self.cpu.mem.read64(iov_ptr + (i as u64) * 16).unwrap_or(0);
+                    let len = (self.cpu.mem.read64(iov_ptr + (i as u64) * 16 + 8).unwrap_or(0) as usize).min(1024 * 1024);
+                    if len == 0 {
+                        continue;
+                    }
+                    let mut tmp = vec![0u8; len];
+                    if self.cpu.mem.read_bytes(base, &mut tmp).is_ok() {
+                        match fd {
+                            1 => self.stdout.extend_from_slice(&tmp),
+                            2 => self.stderr.extend_from_slice(&tmp),
+                            _ => {
+                                if let Some(OpenFd::File(f, _)) = self.fds.get_mut(&fd) {
+                                    let _ = f.write_all(&tmp);
+                                }
+                            }
+                        }
+                        total += len;
+                    }
+                }
+                self.set_bsd_ok(total as u64);
+                self.record_syscall(pc, num, "writev", total as i64);
+            }
+            128 => {
+                // rename(old, new) — restricted to data_root
+                let old_r = self.cpu.mem.read_cstr(self.cpu.st.x[0], 4096);
+                let new_r = self.cpu.mem.read_cstr(self.cpu.st.x[1], 4096);
+                if let (Ok(o), Ok(n)) = (old_r, new_r) {
+                    let oh = self.data_root.join(String::from_utf8_lossy(&o).trim_start_matches('/').trim_start_matches("private/"));
+                    let nh = self.data_root.join(String::from_utf8_lossy(&n).trim_start_matches('/').trim_start_matches("private/"));
+                    if let Some(p) = nh.parent() {
+                        let _ = fs::create_dir_all(p);
+                    }
+                    match fs::rename(&oh, &nh) {
+                        Ok(()) => {
+                            self.set_bsd_ok(0);
+                            self.record_syscall(pc, num, "rename", 0);
+                        }
+                        Err(_) => {
+                            self.set_bsd_err(libc::ENOENT);
+                            self.record_syscall(pc, num, "rename", -libc::ENOENT as i64);
+                        }
+                    }
+                } else {
+                    self.set_bsd_err(libc::EFAULT);
+                }
+            }
+            136 => {
+                // mkdir(path, mode) — restricted to data_root
+                if let Ok(raw) = self.cpu.mem.read_cstr(self.cpu.st.x[0], 4096) {
+                    let guest = String::from_utf8_lossy(&raw).to_string();
+                    let host = self.data_root.join(guest.trim_start_matches('/').trim_start_matches("private/"));
+                    match fs::create_dir_all(&host) {
+                        Ok(()) => {
+                            self.set_bsd_ok(0);
+                            self.record_syscall(pc, num, "mkdir", 0);
+                        }
+                        Err(_) => {
+                            self.set_bsd_err(libc::EIO);
+                            self.record_syscall(pc, num, "mkdir", -libc::EIO as i64);
+                        }
+                    }
+                } else {
+                    self.set_bsd_err(libc::EFAULT);
+                }
             }
             153 | 414 => {
                 // pread(fd, buf, count, offset)
@@ -565,6 +860,26 @@ impl Process64 {
                     }
                 }
             }
+            177 | 178 | 179 | 180 => {
+                // kdebug_typefilter / kdebug_trace_string / kdebug_trace64 / kdebug_trace
+                self.set_bsd_ok(0);
+                self.record_syscall(pc, num, "kdebug_trace", 0);
+            }
+            194 => {
+                // getrlimit(resource, rlp)
+                let rlp = self.cpu.st.x[1];
+                if rlp != 0 {
+                    let _ = self.cpu.mem.write64(rlp, 10240);
+                    let _ = self.cpu.mem.write64(rlp + 8, 10240);
+                }
+                self.set_bsd_ok(0);
+                self.record_syscall(pc, num, "getrlimit", 0);
+            }
+            195 => {
+                // setrlimit
+                self.set_bsd_ok(0);
+                self.record_syscall(pc, num, "setrlimit", 0);
+            }
             197 => {
                 // mmap(addr, len, prot, flags, fd, offset)
                 let hint = self.cpu.st.x[0];
@@ -573,7 +888,8 @@ impl Process64 {
                 let flags = self.cpu.st.x[3] as i32;
                 let fd = self.cpu.st.x[4] as i32;
                 let offset = self.cpu.st.x[5];
-                match self.alloc_vm(hint, len, prot) {
+                let fixed = (flags & libc::MAP_FIXED) != 0;
+                match self.alloc_vm_aligned(hint, len, 0, prot, fixed) {
                     Ok(addr) => {
                         if flags & libc::MAP_ANON == 0 && fd >= 3 {
                             if let Some(OpenFd::File(file, _)) = self.fds.get_mut(&fd) {
@@ -624,6 +940,24 @@ impl Process64 {
                     _ => self.set_bsd_err(libc::EBADF),
                 }
             }
+            201 => {
+                // ftruncate(fd, len)
+                let fd = self.cpu.st.x[0] as i32;
+                let len = self.cpu.st.x[1];
+                match self.fds.get_mut(&fd) {
+                    Some(OpenFd::File(file, _)) => match file.set_len(len) {
+                        Ok(()) => {
+                            self.set_bsd_ok(0);
+                            self.record_syscall(pc, num, "ftruncate", 0);
+                        }
+                        Err(_) => {
+                            self.set_bsd_err(libc::EIO);
+                            self.record_syscall(pc, num, "ftruncate", -libc::EIO as i64);
+                        }
+                    },
+                    _ => self.set_bsd_err(libc::EBADF),
+                }
+            }
             202 => {
                 // sysctl(name_ptr, namelen, oldp, oldlenp, newp, newlen)
                 let name_ptr = self.cpu.st.x[0];
@@ -663,6 +997,11 @@ impl Process64 {
                     self.record_syscall(pc, num, "sysctl", -libc::ENOENT as i64);
                 }
             }
+            234 | 235 => {
+                // getxattr / fgetxattr -> ENOATTR (93)
+                self.set_bsd_err(93);
+                self.record_syscall(pc, num, "getxattr", -93);
+            }
             274 => {
                 // sysctlbyname(name_ptr, namelen, oldp, oldlenp, newp, newlen)
                 let name_ptr = self.cpu.st.x[0];
@@ -686,6 +1025,11 @@ impl Process64 {
                     self.record_syscall(pc, num, "sysctlbyname", -libc::ENOENT as i64);
                 }
             }
+            286 => {
+                // gettid (per-thread uid/gid): ESRCH when thread has no override
+                self.set_bsd_err(libc::ESRCH);
+                self.record_syscall(pc, num, "gettid", -libc::ESRCH as i64);
+            }
             294 => {
                 // shared_region_check_np(uint64_t *start_address)
                 let out_ptr = self.cpu.st.x[0];
@@ -699,34 +1043,76 @@ impl Process64 {
                 self.set_bsd_err(libc::EINVAL);
                 self.record_syscall(pc, num, "shared_region_check_np", -libc::EINVAL as i64);
             }
+            322 | 331 | 483 | 494 | 499 => {
+                // iopolicysys / disable_threadsignal / csrctl / persona / work_interval_ctl
+                self.set_bsd_ok(0);
+                self.record_syscall(pc, num, "bsd_ok_stub", 0);
+            }
             327 => {
                 // issetugid
                 self.set_bsd_ok(0);
                 self.record_syscall(pc, num, "issetugid", 0);
             }
-            338 | 339 | 340 => {
-                // stat64 / fstat64 / lstat64
-                let stat_buf = self.cpu.st.x[1];
-                let meta = if num == 339 {
-                    let fd = self.cpu.st.x[0] as i32;
-                    match self.fds.get(&fd) {
-                        Some(OpenFd::File(f, _)) => f.metadata().ok(),
-                        Some(OpenFd::Dir(p)) => fs::metadata(p).ok(),
-                        None => None,
-                    }
+            336 => {
+                // proc_info(callnum, pid, flavor, arg, buffer, buffersize)
+                let callnum = self.cpu.st.x[0] as u32;
+                let flavor = self.cpu.st.x[2] as u32;
+                let buf = self.cpu.st.x[4];
+                let bufsz = self.cpu.st.x[5] as usize;
+                if callnum == 2 && flavor == 11 && buf != 0 && bufsz > 0 {
+                    // PROC_INFO_CALL_PIDINFO + PROC_PIDPATHINFO
+                    let mut b = self.guest_exec_path.as_bytes().to_vec();
+                    b.push(0);
+                    let n = b.len().min(bufsz);
+                    let _ = self.cpu.mem.write_bytes(buf, &b[..n]);
+                    self.set_bsd_ok(n as u64);
+                    self.record_syscall(pc, num, "proc_info(PIDPATH)", n as i64);
                 } else {
-                    self.cpu.mem.read_cstr(self.cpu.st.x[0], 4096).ok().and_then(|raw| {
+                    if buf != 0 && bufsz > 0 {
+                        let _ = self.cpu.mem.write_bytes(buf, &vec![0u8; bufsz.min(4096)]);
+                    }
+                    self.set_bsd_ok(0);
+                    self.record_syscall(pc, num, "proc_info", 0);
+                }
+            }
+            338 | 339 | 340 | 469 => {
+                // stat64 / fstat64 / lstat64 / fstatat64
+                let (stat_buf, meta) = if num == 339 {
+                    let fd = self.cpu.st.x[0] as i32;
+                    if (0..=2).contains(&fd) {
+                        let mut st = [0u8; 144];
+                        st[0..4].copy_from_slice(&1i32.to_le_bytes());
+                        st[4..6].copy_from_slice(&0o020666u16.to_le_bytes()); // S_IFCHR
+                        st[6..8].copy_from_slice(&1u16.to_le_bytes());
+                        st[8..16].copy_from_slice(&((fd + 1) as u64).to_le_bytes());
+                        st[112..116].copy_from_slice(&16384u32.to_le_bytes());
+                        let _ = self.cpu.mem.write_bytes(self.cpu.st.x[1], &st);
+                        self.set_bsd_ok(0);
+                        self.record_syscall(pc, num, "fstat64(stdio)", 0);
+                        return;
+                    }
+                    let m = match self.fds.get(&fd) {
+                        Some(OpenFd::File(f, _)) => f.metadata().ok(),
+                        Some(OpenFd::Dir(p, _)) => fs::metadata(p).ok(),
+                        None => None,
+                    };
+                    (self.cpu.st.x[1], m)
+                } else if num == 469 {
+                    let m = self.cpu.mem.read_cstr(self.cpu.st.x[1], 4096).ok().and_then(|raw| {
+                        let p = self.resolve_guest_path(&String::from_utf8_lossy(&raw));
+                        fs::metadata(p).ok()
+                    });
+                    (self.cpu.st.x[2], m)
+                } else {
+                    let m = self.cpu.mem.read_cstr(self.cpu.st.x[0], 4096).ok().and_then(|raw| {
                         let p = self.resolve_guest_path(&String::from_utf8_lossy(&raw));
                         if num == 340 { fs::symlink_metadata(p).ok() } else { fs::metadata(p).ok() }
-                    })
+                    });
+                    (self.cpu.st.x[1], m)
                 };
                 if let Some(m) = meta {
                     let mut st = [0u8; 144];
-                    let mode: u16 = if m.is_dir() { 0o040755 } else { 0o100644 };
-                    st[4..6].copy_from_slice(&mode.to_le_bytes());
-                    st[6..8].copy_from_slice(&1u16.to_le_bytes());
-                    st[96..104].copy_from_slice(&m.len().to_le_bytes());
-                    st[112..116].copy_from_slice(&16384u32.to_le_bytes());
+                    Self::write_stat64(&mut st, &m);
                     let _ = self.cpu.mem.write_bytes(stat_buf, &st);
                     self.set_bsd_ok(0);
                     self.record_syscall(pc, num, "stat64", 0);
@@ -735,26 +1121,165 @@ impl Process64 {
                     self.record_syscall(pc, num, "stat64", -libc::ENOENT as i64);
                 }
             }
+            344 => {
+                // getdirentries64(fd, buf, bufsize, position_ptr)
+                let fd = self.cpu.st.x[0] as i32;
+                let buf = self.cpu.st.x[1];
+                let bufsize = (self.cpu.st.x[2] as usize).min(65536);
+                let pos_ptr = self.cpu.st.x[3];
+                let start_idx = if pos_ptr != 0 {
+                    self.cpu.mem.read64(pos_ptr).unwrap_or(0) as usize
+                } else {
+                    0
+                };
+                if let Some(OpenFd::Dir(host_dir, _)) = self.fds.get(&fd) {
+                    let mut names: Vec<(u64, u8, String)> = Vec::new();
+                    names.push((1, 4, ".".to_string()));
+                    names.push((1, 4, "..".to_string()));
+                    if let Ok(rd) = fs::read_dir(host_dir) {
+                        for entry in rd.flatten() {
+                            let ino = entry.metadata().map(|m| m.ino()).unwrap_or(2);
+                            let dtype = entry
+                                .file_type()
+                                .map(|ft| if ft.is_dir() { 4 } else if ft.is_symlink() { 10 } else { 8 })
+                                .unwrap_or(8);
+                            names.push((ino, dtype, entry.file_name().to_string_lossy().into_owned()));
+                        }
+                    }
+                    let mut out = Vec::new();
+                    let mut idx = start_idx;
+                    while idx < names.len() {
+                        let (ino, dtype, ref name) = names[idx];
+                        let nb = name.as_bytes();
+                        let namlen = nb.len().min(255);
+                        let reclen = ((21 + namlen + 1 + 7) & !7) as u16;
+                        if out.len() + (reclen as usize) > bufsize {
+                            break;
+                        }
+                        let base = out.len();
+                        out.resize(base + reclen as usize, 0);
+                        out[base..base + 8].copy_from_slice(&ino.to_le_bytes());
+                        out[base + 8..base + 16].copy_from_slice(&((idx + 1) as u64).to_le_bytes());
+                        out[base + 16..base + 18].copy_from_slice(&reclen.to_le_bytes());
+                        out[base + 18..base + 20].copy_from_slice(&(namlen as u16).to_le_bytes());
+                        out[base + 20] = dtype;
+                        out[base + 21..base + 21 + namlen].copy_from_slice(&nb[..namlen]);
+                        idx += 1;
+                    }
+                    if !out.is_empty() {
+                        let _ = self.cpu.mem.write_bytes(buf, &out);
+                    }
+                    if pos_ptr != 0 {
+                        let _ = self.cpu.mem.write64(pos_ptr, idx as u64);
+                    }
+                    self.set_bsd_ok(out.len() as u64);
+                    self.record_syscall(pc, num, "getdirentries64", out.len() as i64);
+                } else {
+                    self.set_bsd_err(libc::EBADF);
+                    self.record_syscall(pc, num, "getdirentries64", -libc::EBADF as i64);
+                }
+            }
+            345 | 346 => {
+                // statfs64(path, buf) / fstatfs64(fd, buf)
+                let buf = self.cpu.st.x[1];
+                let st = Self::build_statfs64();
+                let _ = self.cpu.mem.write_bytes(buf, &st);
+                self.set_bsd_ok(0);
+                self.record_syscall(pc, num, "statfs64", 0);
+            }
+            347 => {
+                // getfsstat64(buf, bufsize, flags)
+                let buf = self.cpu.st.x[0];
+                let bufsize = self.cpu.st.x[1] as usize;
+                if buf != 0 && bufsize >= 2168 {
+                    let st = Self::build_statfs64();
+                    let _ = self.cpu.mem.write_bytes(buf, &st);
+                }
+                self.set_bsd_ok(1);
+                self.record_syscall(pc, num, "getfsstat64", 1);
+            }
             366 => {
-                // bsdthread_register
-                self.set_bsd_ok(0x4000_0000);
-                self.record_syscall(pc, num, "bsdthread_register", 0);
+                // bsdthread_register: PTHREAD_FEATURE_DISPATCHFUNC | QOS_MAINTENANCE | QOS_DEFAULT | WORKQ_KEVENT
+                self.set_bsd_ok(0x4000_007f);
+                self.record_syscall(pc, num, "bsdthread_register", 0x4000_007f);
+            }
+            367 | 368 => {
+                // workq_open / workq_kernreturn
+                self.set_bsd_ok(0);
+                self.record_syscall(pc, num, "workq", 0);
             }
             372 => {
                 // thread_selfid
                 self.set_bsd_ok(1001);
                 self.record_syscall(pc, num, "thread_selfid", 1001);
             }
-            169 => {
-                // csops(pid, ops, useraddr, usersize)
+            381 => {
+                // __sandbox_ms -> 0 (allowed)
+                self.set_bsd_ok(0);
+                self.record_syscall(pc, num, "sandbox_ms", 0);
+            }
+            463 | 464 => {
+                // openat / openat_nocancel(dirfd, path, flags, mode)
+                let path_addr = self.cpu.st.x[1];
+                let flags = self.cpu.st.x[2] as i32;
+                let raw = match self.cpu.mem.read_cstr(path_addr, 4096) {
+                    Ok(v) => v,
+                    Err(_) => {
+                        self.set_bsd_err(libc::EFAULT);
+                        return;
+                    }
+                };
+                let guest_path = String::from_utf8_lossy(&raw).to_string();
+                let host_path = self.resolve_guest_path(&guest_path);
+                if host_path.is_dir() {
+                    let fd = self.next_fd;
+                    self.next_fd += 1;
+                    self.fds.insert(fd, OpenFd::Dir(host_path, guest_path));
+                    self.set_bsd_ok(fd as u64);
+                    self.record_syscall(pc, num, "openat(dir)", fd as i64);
+                    return;
+                }
+                let mut opts = fs::OpenOptions::new();
+                let acc = flags & 3;
+                opts.read(acc == 0 || acc == 2);
+                opts.write(acc == 1 || acc == 2);
+                if flags & libc::O_CREAT != 0 {
+                    opts.create(true);
+                    if let Some(parent) = host_path.parent() {
+                        let _ = fs::create_dir_all(parent);
+                    }
+                }
+                if flags & libc::O_TRUNC != 0 {
+                    opts.truncate(true);
+                }
+                match opts.open(&host_path) {
+                    Ok(file) => {
+                        let fd = self.next_fd;
+                        self.next_fd += 1;
+                        self.fds.insert(fd, OpenFd::File(file, guest_path));
+                        self.set_bsd_ok(fd as u64);
+                        self.record_syscall(pc, num, "openat", fd as i64);
+                    }
+                    Err(_) => {
+                        self.set_bsd_err(libc::ENOENT);
+                        self.record_syscall(pc, num, "openat", -libc::ENOENT as i64);
+                    }
+                }
+            }
+            169 | 170 => {
+                // csops / csops_audittoken
                 let out = self.cpu.st.x[2];
                 let sz = self.cpu.st.x[3];
                 if out != 0 && sz >= 4 {
-                    // CS_VALID | CS_ADHOC
                     let _ = self.cpu.mem.write32(out, 0x0000_0003);
                 }
                 self.set_bsd_ok(0);
                 self.record_syscall(pc, num, "csops", 0);
+            }
+            438 => {
+                // shared_region_map_and_slide_np
+                self.set_bsd_ok(0);
+                self.record_syscall(pc, num, "shared_region_map_and_slide_np", 0);
             }
             439 => {
                 // kas_info
@@ -803,12 +1328,19 @@ impl Process64 {
     fn handle_mach_trap(&mut self, pc: u64, num: i64) {
         self.cpu.st.set_carry(false);
         match num {
+            -3 | -4 => {
+                // mach_absolute_time_kernel / mach_continuous_time_kernel
+                self.cpu.st.x[0] = self.cpu.executed;
+                self.record_syscall(pc, num, "mach_absolute_time", self.cpu.executed as i64);
+            }
             -10 => {
                 // _kernelrpc_mach_vm_allocate_trap(target, addr_ptr, size, flags)
                 let addr_ptr = self.cpu.st.x[1];
                 let size = self.cpu.st.x[2];
+                let flags = self.cpu.st.x[3] as u32;
                 let hint = self.cpu.mem.read64(addr_ptr).unwrap_or(0);
-                match self.alloc_vm(hint, size, PROT_R | PROT_W) {
+                let fixed = (flags & 1) == 0 && hint != 0;
+                match self.alloc_vm_aligned(hint, size, 0, PROT_R | PROT_W, fixed) {
                     Ok(va) => {
                         let _ = self.cpu.mem.write64(addr_ptr, va);
                         self.cpu.st.x[0] = 0;
@@ -833,6 +1365,38 @@ impl Process64 {
                 self.cpu.st.x[0] = 0;
                 self.record_syscall(pc, num, "mach_vm_protect", 0);
             }
+            -15 => {
+                // _kernelrpc_mach_vm_map_trap(target, addr_ptr, size, mask, flags, cur_prot)
+                let addr_ptr = self.cpu.st.x[1];
+                let size = self.cpu.st.x[2];
+                let mask = self.cpu.st.x[3];
+                let flags = self.cpu.st.x[4] as u32;
+                let prot = Self::bsd_prot(self.cpu.st.x[5] as u32);
+                let hint = self.cpu.mem.read64(addr_ptr).unwrap_or(0);
+                let fixed = (flags & 1) == 0 && hint != 0;
+                match self.alloc_vm_aligned(hint, size, mask, prot, fixed) {
+                    Ok(va) => {
+                        let _ = self.cpu.mem.write64(addr_ptr, va);
+                        self.cpu.st.x[0] = 0;
+                        self.record_syscall(pc, num, "mach_vm_map", va as i64);
+                    }
+                    Err(_) => {
+                        self.cpu.st.x[0] = 3;
+                        self.record_syscall(pc, num, "mach_vm_map", 3);
+                    }
+                }
+            }
+            -16 | -76 => {
+                // _kernelrpc_mach_port_allocate_trap / _kernelrpc_mach_port_construct_trap
+                let out_ptr = if num == -76 { self.cpu.st.x[3] } else { self.cpu.st.x[2] };
+                let port = self.next_mach_port;
+                self.next_mach_port += 4;
+                if out_ptr != 0 {
+                    let _ = self.cpu.mem.write32(out_ptr, port);
+                }
+                self.cpu.st.x[0] = 0;
+                self.record_syscall(pc, num, "mach_port_alloc", port as i64);
+            }
             -26 => {
                 // mach_reply_port
                 let port = self.next_mach_port;
@@ -842,18 +1406,28 @@ impl Process64 {
             }
             -27 => {
                 // thread_self_trap
-                self.cpu.st.x[0] = 0x203;
-                self.record_syscall(pc, num, "thread_self_trap", 0x203);
+                self.cpu.st.x[0] = THREAD_PORT as u64;
+                self.record_syscall(pc, num, "thread_self_trap", THREAD_PORT as i64);
             }
             -28 => {
                 // task_self_trap
-                self.cpu.st.x[0] = 0x103;
-                self.record_syscall(pc, num, "task_self_trap", 0x103);
+                self.cpu.st.x[0] = TASK_PORT as u64;
+                self.record_syscall(pc, num, "task_self_trap", TASK_PORT as i64);
             }
             -29 => {
                 // host_self_trap
-                self.cpu.st.x[0] = 0x303;
-                self.record_syscall(pc, num, "host_self_trap", 0x303);
+                self.cpu.st.x[0] = HOST_PORT as u64;
+                self.record_syscall(pc, num, "host_self_trap", HOST_PORT as i64);
+            }
+            -31 | -32 => {
+                // mach_msg_trap / mach_msg_overwrite_trap(msg, option, send_size, rcv_size, rcv_name, timeout, notify)
+                let msg_addr = self.cpu.st.x[0];
+                let option = self.cpu.st.x[1] as u32;
+                let send_size = self.cpu.st.x[2] as usize;
+                let rcv_size = self.cpu.st.x[3] as usize;
+                let rcv_name = self.cpu.st.x[4] as u32;
+                let kr = self.handle_mach_msg(pc, msg_addr, option, send_size, rcv_size, rcv_name);
+                self.cpu.st.x[0] = kr as u64;
             }
             -89 => {
                 // mach_timebase_info_trap(info_ptr)
@@ -868,6 +1442,212 @@ impl Process64 {
                 self.record_syscall(pc, num, "mach_trap", 0);
             }
         }
+    }
+
+    fn handle_mach_msg(
+        &mut self,
+        pc: u64,
+        msg_addr: u64,
+        option: u32,
+        send_size: usize,
+        rcv_size: usize,
+        rcv_name: u32,
+    ) -> u32 {
+        const MACH_SEND_MSG: u32 = 1;
+        const MACH_RCV_MSG: u32 = 2;
+        const NDR: [u8; 8] = [0, 0, 0, 0, 1, 0, 0, 0];
+
+        if (option & MACH_SEND_MSG) != 0 && send_size >= 24 {
+            let mut req = vec![0u8; send_size.min(65536)];
+            if self.cpu.mem.read_bytes(msg_addr, &mut req).is_err() {
+                return 0x1000_0002; // MACH_SEND_INVALID_DATA
+            }
+            let remote = u32::from_le_bytes(req[8..12].try_into().unwrap());
+            let local = u32::from_le_bytes(req[12..16].try_into().unwrap());
+            let msgh_id = i32::from_le_bytes(req[20..24].try_into().unwrap());
+            self.record_syscall(pc, msgh_id as i64, "mach_msg", remote as i64);
+
+            let reply = match (remote, msgh_id) {
+                (HOST_PORT, 200) => {
+                    // host_info(host, flavor, out, count)
+                    let flavor = if req.len() >= 36 { u32::from_le_bytes(req[32..36].try_into().unwrap()) } else { 1 };
+                    let mut rep = vec![0u8; 36 + 64];
+                    rep[0..4].copy_from_slice(&0x12u32.to_le_bytes());
+                    rep[8..12].copy_from_slice(&local.to_le_bytes());
+                    rep[20..24].copy_from_slice(&300i32.to_le_bytes());
+                    rep[24..32].copy_from_slice(&NDR);
+                    if flavor == 1 {
+                        // HOST_BASIC_INFO (12 u32 words)
+                        let words: [u32; 12] = [
+                            self.persona.ncpu,
+                            self.persona.ncpu,
+                            self.persona.memsize.min(u32::MAX as u64) as u32,
+                            self.persona.cputype,
+                            self.persona.cpusubtype,
+                            self.persona.ncpu,
+                            self.persona.ncpu,
+                            self.persona.memsize as u32,
+                            (self.persona.memsize >> 32) as u32,
+                            self.persona.ncpu,
+                            self.persona.ncpu,
+                            self.persona.ncpu,
+                        ];
+                        rep[36..40].copy_from_slice(&12u32.to_le_bytes());
+                        for (i, w) in words.iter().enumerate() {
+                            rep[40 + i * 4..44 + i * 4].copy_from_slice(&w.to_le_bytes());
+                        }
+                        rep.truncate(40 + 48);
+                    } else {
+                        rep[36..40].copy_from_slice(&0u32.to_le_bytes());
+                        rep.truncate(40);
+                    }
+                    let sz = rep.len() as u32;
+                    rep[4..8].copy_from_slice(&sz.to_le_bytes());
+                    Some(rep)
+                }
+                (HOST_PORT, 202) => {
+                    // host_page_size -> 16384
+                    let mut rep = vec![0u8; 40];
+                    rep[0..4].copy_from_slice(&0x12u32.to_le_bytes());
+                    rep[4..8].copy_from_slice(&40u32.to_le_bytes());
+                    rep[8..12].copy_from_slice(&local.to_le_bytes());
+                    rep[20..24].copy_from_slice(&302i32.to_le_bytes());
+                    rep[24..32].copy_from_slice(&NDR);
+                    rep[36..40].copy_from_slice(&16384u32.to_le_bytes());
+                    Some(rep)
+                }
+                (HOST_PORT, 205) | (HOST_PORT, 206) => {
+                    // host_get_io_master (205) / host_get_clock_service (206) -> complex reply with port
+                    let port = if msgh_id == 205 { IO_MASTER_PORT } else { SYSTEM_CLOCK_PORT };
+                    let mut rep = vec![0u8; 40];
+                    rep[0..4].copy_from_slice(&0x8000_0012u32.to_le_bytes());
+                    rep[4..8].copy_from_slice(&40u32.to_le_bytes());
+                    rep[8..12].copy_from_slice(&local.to_le_bytes());
+                    rep[20..24].copy_from_slice(&(msgh_id + 100).to_le_bytes());
+                    rep[24..28].copy_from_slice(&1u32.to_le_bytes()); // descriptor_count = 1
+                    rep[28..32].copy_from_slice(&port.to_le_bytes());
+                    rep[38] = 17; // MACH_MSG_TYPE_PORT_SEND
+                    rep[39] = 0;  // MACH_MSG_PORT_DESCRIPTOR
+                    Some(rep)
+                }
+                (HOST_PORT, 222) => {
+                    // host_create_mach_voucher -> return fresh dummy voucher port
+                    let vport = self.next_mach_port;
+                    self.next_mach_port += 4;
+                    let mut rep = vec![0u8; 40];
+                    rep[0..4].copy_from_slice(&0x8000_0012u32.to_le_bytes());
+                    rep[4..8].copy_from_slice(&40u32.to_le_bytes());
+                    rep[8..12].copy_from_slice(&local.to_le_bytes());
+                    rep[20..24].copy_from_slice(&322i32.to_le_bytes());
+                    rep[24..28].copy_from_slice(&1u32.to_le_bytes());
+                    rep[28..32].copy_from_slice(&vport.to_le_bytes());
+                    rep[38] = 17;
+                    rep[39] = 0;
+                    Some(rep)
+                }
+                (SYSTEM_CLOCK_PORT, 1000) => {
+                    // clock_get_time(clock, &cur_time { u32 tv_sec, i32 tv_nsec })
+                    let dur = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+                    let mut rep = vec![0u8; 44];
+                    rep[0..4].copy_from_slice(&0x12u32.to_le_bytes());
+                    rep[4..8].copy_from_slice(&44u32.to_le_bytes());
+                    rep[8..12].copy_from_slice(&local.to_le_bytes());
+                    rep[20..24].copy_from_slice(&1100i32.to_le_bytes());
+                    rep[24..32].copy_from_slice(&NDR);
+                    rep[36..40].copy_from_slice(&(dur.as_secs() as u32).to_le_bytes());
+                    rep[40..44].copy_from_slice(&dur.subsec_nanos().to_le_bytes());
+                    Some(rep)
+                }
+                (HOST_PORT, 219) => {
+                    // host_statistics64(host, flavor=4 HOST_VM_INFO64, out, count)
+                    let count = 38u32; // HOST_VM_INFO64_COUNT = 38 u32s (152 bytes)
+                    let mut rep = vec![0u8; 40 + (count as usize) * 4];
+                    rep[0..4].copy_from_slice(&0x12u32.to_le_bytes());
+                    let sz = rep.len() as u32;
+                    rep[4..8].copy_from_slice(&sz.to_le_bytes());
+                    rep[8..12].copy_from_slice(&local.to_le_bytes());
+                    rep[20..24].copy_from_slice(&319i32.to_le_bytes());
+                    rep[24..32].copy_from_slice(&NDR);
+                    rep[36..40].copy_from_slice(&count.to_le_bytes());
+                    // Populate realistic iPhone 8 2 GiB (131072 x 16K pages) VM stats
+                    let vm = &mut rep[40..];
+                    vm[0..4].copy_from_slice(&65536u32.to_le_bytes()); // free_count
+                    vm[4..8].copy_from_slice(&32768u32.to_le_bytes()); // active_count
+                    vm[8..12].copy_from_slice(&16384u32.to_le_bytes()); // inactive_count
+                    vm[12..16].copy_from_slice(&16384u32.to_le_bytes()); // wire_count
+                    Some(rep)
+                }
+                (TASK_PORT, 3418) => {
+                    // semaphore_create(task, &semaphore, policy, value) -> complex reply with semaphore port
+                    let sport = self.next_mach_port;
+                    self.next_mach_port += 4;
+                    let mut rep = vec![0u8; 40];
+                    rep[0..4].copy_from_slice(&0x8000_0012u32.to_le_bytes());
+                    rep[4..8].copy_from_slice(&40u32.to_le_bytes());
+                    rep[8..12].copy_from_slice(&local.to_le_bytes());
+                    rep[20..24].copy_from_slice(&3518i32.to_le_bytes());
+                    rep[24..28].copy_from_slice(&1u32.to_le_bytes());
+                    rep[28..32].copy_from_slice(&sport.to_le_bytes());
+                    rep[38] = 17; // MACH_MSG_TYPE_PORT_SEND
+                    rep[39] = 0;  // MACH_MSG_PORT_DESCRIPTOR
+                    Some(rep)
+                }
+                (TASK_PORT, 3409) => {
+                    // task_get_special_port(task, which_port)
+                    let which = if req.len() >= 36 { u32::from_le_bytes(req[32..36].try_into().unwrap()) } else { 4 };
+                    let port = match which {
+                        1 => HOST_PORT,
+                        4 => BOOTSTRAP_PORT,
+                        _ => 0,
+                    };
+                    let mut rep = vec![0u8; 40];
+                    rep[0..4].copy_from_slice(&0x8000_0012u32.to_le_bytes());
+                    rep[4..8].copy_from_slice(&40u32.to_le_bytes());
+                    rep[8..12].copy_from_slice(&local.to_le_bytes());
+                    rep[20..24].copy_from_slice(&3509i32.to_le_bytes());
+                    rep[24..28].copy_from_slice(&1u32.to_le_bytes());
+                    rep[28..32].copy_from_slice(&port.to_le_bytes());
+                    rep[38] = 17;
+                    rep[39] = 0;
+                    Some(rep)
+                }
+                _ => {
+                    // Generic MIG success reply (kern_return_t = 0) when a reply port is provided
+                    if local != 0 {
+                        let mut rep = vec![0u8; 36];
+                        rep[0..4].copy_from_slice(&0x12u32.to_le_bytes());
+                        rep[4..8].copy_from_slice(&36u32.to_le_bytes());
+                        rep[8..12].copy_from_slice(&local.to_le_bytes());
+                        rep[20..24].copy_from_slice(&(msgh_id.wrapping_add(100)).to_le_bytes());
+                        rep[24..32].copy_from_slice(&NDR);
+                        Some(rep)
+                    } else {
+                        None
+                    }
+                }
+            };
+            if let Some(rep) = reply {
+                if local != 0 {
+                    self.mach_queues.entry(local).or_default().push_back(rep);
+                }
+            }
+        }
+
+        if (option & MACH_RCV_MSG) != 0 {
+            if let Some(mut msg) = self.mach_queues.get_mut(&rcv_name).and_then(|q| q.pop_front()) {
+                // Append minimal 8-byte trailer if room permits
+                if msg.len() + 8 <= rcv_size {
+                    msg.extend_from_slice(&[0u8; 8]);
+                }
+                if msg.len() <= rcv_size {
+                    let _ = self.cpu.mem.write_bytes(msg_addr, &msg);
+                    return 0;
+                }
+                return 0x1000_4004; // MACH_RCV_TOO_LARGE
+            }
+            return 0x1000_4003; // MACH_RCV_TIMED_OUT
+        }
+        0
     }
 
     /// Hypercall channel (`SVC #0x90`) for native `arm64-apple-ios11.0` guest UI framebuffer, input, clock, and dyld probe.
